@@ -205,3 +205,40 @@ test "columns declared DECIMAL, NUMERIC or JSON give Decimals and JsonValues" {
     assertEq(r.get("price") is Decimal && r.get("qty") is Decimal && r.get("label") is string && r.get("meta") is JsonValue, true)
     assertEq(r.getDecimal("label") == Decimal.parse("0.1"), true)
 }
+
+test "a transaction the database ended itself: its own error, not a missing savepoint" {
+    if (!Sqlite.available()) { return }
+    let db = Sqlite.open(":memory:")
+    db.exec("CREATE TABLE t (n INT)")
+    // (ROLLBACK by hand stands in for SQLite rolling back on its own, as on a full disk)
+    let caught = ""
+    try {
+        db.transaction(fn() {
+            db.transaction(fn() {
+                db.execute("INSERT INTO t VALUES (1)")
+                db.exec("ROLLBACK")
+                db.execute("INSERT INTO missing VALUES (1)")
+            })
+        })
+    } catch (e: DbError) { caught = e.message() }
+    assertEq(Str.contains(caught, "missing"), true)
+    assertEq(db.inTransaction(), false)
+    assertEq(db.queryValue("SELECT COUNT(*) FROM t") as long, 0 as long)
+
+    // swallowed inside, the commit says nothing was saved (with the error's code)
+    let committed = ""
+    try {
+        db.transaction(fn() {
+            db.transaction(fn() {
+                db.execute("INSERT INTO t VALUES (2)")
+                db.exec("ROLLBACK")
+                try { db.execute("INSERT INTO missing VALUES (1)") } catch (e: DbError) {}
+            })
+        })
+    } catch (e: DbError) { committed = e.message() }
+    assertEq(Str.contains(committed, "nothing in it was saved"), true)
+    assertEq(db.inTransaction(), false)
+    db.transaction(fn() { db.execute("INSERT INTO t VALUES (3)") })
+    assertEq(db.queryValue("SELECT COUNT(*) FROM t") as long, 1 as long)
+    db.close()
+}

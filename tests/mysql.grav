@@ -293,3 +293,45 @@ test "a connection the server dropped while idle reconnects on its next use" {
     assertEq(db.reconnects, 2)
     db.close()
 }
+
+test "a deadlock reaches the caller as itself, savepoints and all" {
+    let first = server()
+    if (first == null) { return }
+    first.exec("DROP TABLE IF EXISTS gdb_dl; CREATE TABLE gdb_dl (id INT PRIMARY KEY, v INT) ENGINE = InnoDB; " +
+               "INSERT INTO gdb_dl VALUES (1, 0), (2, 0)")
+    first.close()
+    let url = env("GRAV_DB_MYSQL")
+    let errors = new Array<string>()
+    let lock = new Mutex()
+    let worker = fn(mine: int, theirs: int) -> Thread {
+        return Thread.spawn(fn() {
+            let c = MySql.open(url)
+            try {
+                c.transaction(fn() {
+                    c.transaction(fn() {                   // (a savepoint: what used to hide the deadlock)
+                        c.execute("UPDATE gdb_dl SET v = v + 1 WHERE id = ?", [mine])
+                        Time.sleepMs(300)
+                        c.execute("UPDATE gdb_dl SET v = v + 1 WHERE id = ?", [theirs])
+                    })
+                })
+            } catch (e: DbError) {
+                lock.lock()
+                errors.push("${e.code} ${e.message()}")
+                lock.unlock()
+            }
+            assertEq(c.inTransaction(), false)
+            c.close()
+        })
+    }
+    let a = worker(1, 2)
+    let b = worker(2, 1)
+    a.join()
+    b.join()
+    assertEq(errors.size(), 1)
+    assertEq(Str.startsWith(errors[0], "1213 "), true)
+    assertEq(Str.contains(errors[0], "SAVEPOINT"), false)
+    let last = server()
+    assertEq(last.queryValue("SELECT SUM(v) FROM gdb_dl") as long, 2 as long)   // (the survivor's two)
+    last.exec("DROP TABLE gdb_dl")
+    last.close()
+}

@@ -53,6 +53,7 @@ namespace db {
         void (*free)(void*);
         int (*busy_timeout)(sqlite3*, int);
         const char* (*libversion)(void);
+        int (*get_autocommit)(sqlite3*);
     } grav_sq;
     static int grav_sq_ok = 0;
     static pthread_once_t grav_sq_once = PTHREAD_ONCE_INIT;
@@ -81,6 +82,7 @@ namespace db {
         GRAV_SQ_FN(changes, "sqlite3_changes"); GRAV_SQ_FN(last_insert_rowid, "sqlite3_last_insert_rowid");
         GRAV_SQ_FN(exec, "sqlite3_exec"); GRAV_SQ_FN(free, "sqlite3_free");
         GRAV_SQ_FN(busy_timeout, "sqlite3_busy_timeout"); GRAV_SQ_FN(libversion, "sqlite3_libversion");
+        GRAV_SQ_FN(get_autocommit, "sqlite3_get_autocommit");
     #undef GRAV_SQ_FN
         void** all = (void**)&grav_sq;
         grav_sq_ok = 1;
@@ -223,6 +225,13 @@ namespace db {
         fn changes() -> long { self.need(); let db = self.db; return %{ grav_sq.changes((sqlite3*)db) %} as long; }
         fn isOpen() -> bool { return self.openFlag; }
         fn driver() -> string { return "sqlite"; }
+        // Some errors (disk full, I/O, out of memory, an interrupt) make SQLite roll the
+        // transaction back itself: then it is back in autocommit mode.
+        protected fn endsTransaction(e: DbError) -> bool {
+            if (!self.openFlag) { return true; }
+            let db = self.db;
+            return %{ grav_sq.get_autocommit((sqlite3*)db) %} as int != 0;
+        }
         // How long (ms) to wait for another connection's lock before failing.
         fn setBusyTimeout(ms: int) { self.need(); let db = self.db; %{ grav_sq.busy_timeout((sqlite3*)db, ms); %}; }
         fn close() {

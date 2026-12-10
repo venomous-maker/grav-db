@@ -624,6 +624,12 @@ namespace db {
         }
         protected fn done(st: Statement) {}
         protected fn beginSql() -> string { return "START TRANSACTION"; }
+        // A deadlock (1213) rolls back the whole transaction; so does losing the
+        // connection (2006 server gone, 2013 lost during a query). A lock wait timeout
+        // (1205) undoes only the statement, unless innodb_rollback_on_timeout is set.
+        protected fn endsTransaction(e: DbError) -> bool {
+            return e.code == 1213 || e.code == 2006 || e.code == 2013;
+        }
         // An INSERT's rows go as multi-row INSERTs; other statements one by one.
         protected fn batch(sql: string, rows: Array<Array<any>>) -> long {
             let st = self.borrow(sql) as MySqlStatement;

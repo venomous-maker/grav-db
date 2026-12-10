@@ -274,7 +274,23 @@ namespace db {
     // holds what they share. One thread uses a connection at a time.
     abstract class Connection {
         private depth: int                       // open transactions (savepoints nest inside the first)
-        constructor() { self.depth = 0; }
+        // The error with which the database itself ended the open transaction, savepoints
+        // and all (a MySQL deadlock): until it is unwound there is no savepoint to go back to.
+        private lostTo: DbError
+        constructor() { self.depth = 0; self.lostTo = null; }
+
+        // Whether `e`, raised inside a transaction, means the database rolled the whole
+        // transaction back on its own (drivers say: a MySQL deadlock does, a PostgreSQL
+        // error only marks it aborted, which a savepoint rollback repairs).
+        protected fn endsTransaction(e: DbError) -> bool { return false; }
+        // Notes a statement's error: one that ended the transaction is kept, so the
+        // rollbacks that follow skip the savepoints it took away and the error itself,
+        // not a missing savepoint, is what the caller sees.
+        protected fn failed(e: Exception) {
+            if (self.depth > 0 && self.lostTo == null && e is DbError && self.endsTransaction(e as DbError)) {
+                self.lostTo = e as DbError;
+            }
+        }
 
         // A statement for `sql`, parsed now: yours to run and close.
         abstract fn prepare(sql: string) -> Statement
@@ -292,17 +308,21 @@ namespace db {
         // A statement for one call (the driver may lend a cached one, so the caller
         // must not keep it); `done(st)` hands it back.
         protected fn borrow(sql: string) -> Statement { return self.prepare(sql); }
+        // borrow, noting an error in preparing it as failed does a statement's.
+        private fn lend(sql: string) -> Statement {
+            try { return self.borrow(sql); } catch (e: Exception) { self.failed(e); throw e; }
+        }
         protected fn done(st: Statement) { st.close(); }
 
         // Every row of `sql` run with `args`.
         fn query(sql: string, args: Array<any> = new Array<any>()) -> ResultSet {
-            let st = self.borrow(sql);
-            try { let r = st.query(args); self.done(st); return r; } catch (e: Exception) { self.done(st); throw e; }
+            let st = self.lend(sql);
+            try { let r = st.query(args); self.done(st); return r; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
         }
         // The first row of `sql`, or null when it has none (no more rows are read).
         fn queryOne(sql: string, args: Array<any> = new Array<any>()) -> Row {
-            let st = self.borrow(sql);
-            try { let r = st.queryOne(args); self.done(st); return r; } catch (e: Exception) { self.done(st); throw e; }
+            let st = self.lend(sql);
+            try { let r = st.queryOne(args); self.done(st); return r; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
         }
         // The first column of the first row (`SELECT COUNT(*) ...`), or null.
         fn queryValue(sql: string, args: Array<any> = new Array<any>()) -> any {
@@ -311,8 +331,8 @@ namespace db {
         }
         // Runs `sql` with `args`; the number of rows it changed.
         fn execute(sql: string, args: Array<any> = new Array<any>()) -> long {
-            let st = self.borrow(sql);
-            try { let n = st.run(args); self.done(st); return n; } catch (e: Exception) { self.done(st); throw e; }
+            let st = self.lend(sql);
+            try { let n = st.run(args); self.done(st); return n; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
         }
         // Runs `sql` once for each list of arguments in `rows`, all in one
         // transaction (a savepoint inside one), so either every row goes in or
@@ -322,13 +342,13 @@ namespace db {
             if (rows.isEmpty()) { return 0; }
             self.begin();
             let n = 0 as long;
-            try { n = self.batch(sql, rows); } catch (e: Exception) { self.rollback(); throw e; }
+            try { n = self.batch(sql, rows); } catch (e: Exception) { self.failed(e); self.rollback(); throw e; }
             self.commit();
             return n;
         }
         // Runs `sql` with each of `rows` (inside executeMany's transaction).
         protected fn batch(sql: string, rows: Array<Array<any>>) -> long {
-            let st = self.borrow(sql);
+            let st = self.lend(sql);
             let n = 0 as long;
             try { for (r in rows) { n += st.run(r); } } catch (e: Exception) { self.done(st); throw e; }
             self.done(st);
@@ -341,8 +361,8 @@ namespace db {
         }
         // Calls `f` with each row of `sql` as it is read, without collecting them.
         fn each(sql: string, args: Array<any>, f: fn(Row)) {
-            let st = self.borrow(sql);
-            try { st.each(args, f); self.done(st); } catch (e: Exception) { self.done(st); throw e; }
+            let st = self.lend(sql);
+            try { st.each(args, f); self.done(st); } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
         }
 
         // Runs `body` in a transaction: committed when it returns, rolled back when
@@ -353,6 +373,7 @@ namespace db {
             try {
                 body();
             } catch (e: Exception) {
+                self.failed(e);
                 self.rollback();
                 throw e;
             }
@@ -364,8 +385,20 @@ namespace db {
             self.depth += 1;
         }
         // Commits the innermost transaction or savepoint.
+        // When the database had already ended the transaction (see endsTransaction) nothing
+        // in it is saved, so this throws that error, as a DbError with its code (a retry
+        // that looks for deadlocks sees one).
         fn commit() {
             if (self.depth == 0) { throw new StateError("commit without a transaction"); }
+            if (self.lostTo != null) {
+                let lost = self.lostTo;
+                self.depth -= 1;
+                if (self.depth == 0) { self.lostTo = null; }
+                let e = new DbError("the database rolled the transaction back, so nothing in it was saved: " +
+                    lost.message(), lost.code, lost.sql);
+                e.state = lost.state;
+                throw e;
+            }
             self.depth -= 1;
             if (self.depth == 0) { self.exec("COMMIT"); } else { self.exec("RELEASE SAVEPOINT grav_sp${self.depth}"); }
         }
@@ -373,6 +406,12 @@ namespace db {
         fn rollback() {
             if (self.depth == 0) { throw new StateError("rollback without a transaction"); }
             self.depth -= 1;
+            if (self.lostTo != null) {
+                // (the database rolled it all back already: there is no savepoint to return
+                // to, nor a transaction to end: SQLite refuses a ROLLBACK with none open)
+                if (self.depth == 0) { self.lostTo = null; }
+                return;
+            }
             if (self.depth == 0) { self.exec("ROLLBACK"); }
             else { self.exec("ROLLBACK TO SAVEPOINT grav_sp${self.depth}"); self.exec("RELEASE SAVEPOINT grav_sp${self.depth}"); }
         }
