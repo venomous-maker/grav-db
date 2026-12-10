@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.2.2 (2026-12-10)
+
 - A transaction the database ended itself (a MySQL deadlock, 1213; a lost
   connection, 2006/2013; on SQLite, anything that rolled it back) reaches the
   caller as that error. Inside nested transactions the rollback to a savepoint
