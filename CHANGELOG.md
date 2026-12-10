@@ -6,6 +6,14 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- A transaction the database ended itself (a MySQL deadlock, 1213; a lost
+  connection, 2006/2013; on SQLite, anything that rolled it back) reaches the
+  caller as that error. Inside nested transactions the rollback to a savepoint
+  used to fail first, with "SAVEPOINT grav_sp1 does not exist", and that error
+  replaced the deadlock, so a retry on deadlocks never saw one. The enclosing
+  levels' rollbacks then send nothing, and a commit after the error was caught
+  throws, saying the transaction was rolled back, instead of reporting success.
+
 ## 0.2.1 (2026-11-27)
 
 ### Fixes
