@@ -331,7 +331,7 @@ test "a deadlock reaches the caller as itself, savepoints and all" {
     assertEq(Str.startsWith(errors[0], "1213 "), true)
     assertEq(Str.contains(errors[0], "SAVEPOINT"), false)
     let last = server()
-    assertEq(last.queryValue("SELECT SUM(v) FROM gdb_dl") as long, 2 as long)   // (the survivor's two)
+    assertEq(last.queryValue("SELECT CAST(SUM(v) AS SIGNED) FROM gdb_dl") as long, 2 as long)   // (the survivor's two; SUM of INT is DECIMAL)
     last.exec("DROP TABLE gdb_dl")
     last.close()
 }
