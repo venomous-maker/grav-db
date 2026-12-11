@@ -190,6 +190,32 @@ lends connections: `pool.with(fn(c) { ... })` takes one (opening it if none is
 free, waiting while `max` are out) and gives it back afterwards, rolling back a
 transaction left open. `acquire()` / `release(c)` do the same by hand.
 
+**Deadlines and cancellation.** A `Context` (grav 1.17's `std/concurrency`)
+says when work should stop. `pool.with(ctx, fn(c) { ... })` waits for a
+connection no longer than the context allows, then checks it before every
+statement the function runs: once it has ended, the next statement throws its
+error (`CancelledError`, or `TimeoutError("deadline exceeded")`) instead of
+running, and the transaction left open is rolled back when the connection goes
+back to the pool. `c.within(ctx, fn(c) { ... })` does the same on a connection
+of your own. A statement already running is not cut short: the MySQL and
+PostgreSQL client libraries wait for their answers themselves.
+
+```grav
+// an HTTP handler: stop when the client's request has ended
+pool.with(req.context(), fn(c: Connection) {
+    for (id in ids) { c.execute("UPDATE orders SET seen = 1 WHERE id = ?", [id]) }
+})
+```
+
+**Tracing.** Inside a span of `Tracer.global()` (grav 1.17's `std/sys/trace`),
+each statement run through `query`, `queryOne`, `queryValue`, `execute`,
+`insert`, `each` and `executeMany` is a client span named by its first word and
+driver (`SELECT postgres`), with `db.system.name`, `db.operation.name`,
+`db.query.text` (the SQL as written: arguments are never recorded), the rows a
+query returned, and the batch size of `executeMany`. A statement that fails marks
+its span failed, with the database's error code. Untraced statements cost about
+3 ns more than before.
+
 ## Speed and memory
 
 On a 4-core laptop (i5-8350U), against Python's fastest C-based clients doing

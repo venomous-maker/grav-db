@@ -242,3 +242,84 @@ test "a transaction the database ended itself: its own error, not a missing save
     assertEq(db.queryValue("SELECT COUNT(*) FROM t") as long, 1 as long)
     db.close()
 }
+
+test "inside a span, statements are client spans" {
+    if (!Sqlite.available()) { return }
+    let db = fresh()
+    let mem = new MemorySpanExporter()
+    let tr = Tracer.global().setExporter(mem)
+    db.query("SELECT 1")                                         // no span is current: nothing recorded
+    tr.span("report", fn(s: Span) {
+        db.query("SELECT * FROM users WHERE age > ?", [1])
+        db.queryOne("  SELECT email FROM users")
+        db.execute("UPDATE users SET age = age + 1")
+        db.executeMany("INSERT INTO users (email) VALUES (?)", [["c@example.com"], ["d@example.com"]])
+        try { db.query("SELEC nonsense") } catch (e: DbError) {}
+    })
+    tr.flush()
+    tr.setExporter(null)
+    let spans = mem.taken()
+    let names = new Array<string>()
+    for (s in spans) { names.push("${s.kind}:${s.name}") }
+    assertEq(Str.join(names, ","), "client:SELECT sqlite,client:SELECT sqlite,client:UPDATE sqlite,client:INSERT sqlite,client:SELEC sqlite,internal:report")
+    assertEq(spans[0].parentId, spans[5].spanId)
+    assertEq(spans[0].attribute("db.system.name"), "sqlite")
+    assertEq(spans[0].attribute("db.query.text"), "SELECT * FROM users WHERE age > ?")
+    assertEq(spans[0].attribute("db.response.returned_rows"), "1")
+    assertEq(spans[3].attribute("db.operation.batch.size"), "2")
+    assertEq(spans[4].statusCode, 2)
+    assertEq(Connection.operation("  (select 1)"), "SELECT")
+    assertEq(Connection.operation(""), "")
+}
+
+test "within a context, statements stop once it ends" {
+    if (!Sqlite.available()) { return }
+    let db = fresh()
+    let ctx = Context.withCancel()
+    let ran = 0
+    let caught = ""
+    try {
+        db.within(ctx, fn(c: Connection) {
+            c.execute("UPDATE users SET age = 1")
+            ran += 1
+            ctx.cancel("client went away")
+            c.execute("UPDATE users SET age = 2")                // not run
+            ran += 1
+        })
+    } catch (e: CancelledError) { caught = e.message() }
+    assertEq("${ran} ${caught}", "1 client went away")
+    assertEq(db.queryValue("SELECT MAX(age) FROM users") as long, 1 as long)
+    db.query("SELECT 1")                                         // outside within(): unaffected
+    let late = Context.withTimeout(0)
+    try { db.within(late, fn(c: Connection) { c.query("SELECT 1") }) } catch (e: TimeoutError) { caught = e.message() }
+    assertEq(caught, "deadline exceeded")
+}
+
+test "a pool's wait ends with the context, and an open transaction is rolled back" {
+    if (!Sqlite.available()) { return }
+    let path = "/tmp/grav-db-ctx-${Process.pid()}.db"
+    let setup = Sqlite.open(path)
+    setup.exec("CREATE TABLE t (n INTEGER)")
+    setup.close()
+    let pool = new Pool(1, fn() -> Connection { return Sqlite.open(path) })
+    let held = pool.acquire()
+    let caught = ""
+    try { pool.with(Context.withTimeout(80), fn(c: Connection) { c.query("SELECT 1") }) } catch (e: TimeoutError) { caught = e.message() }
+    assertEq(caught, "deadline exceeded")
+    pool.release(held)
+    let ctx = Context.withCancel()
+    try {
+        pool.with(ctx, fn(c: Connection) {
+            c.begin()
+            c.execute("INSERT INTO t VALUES (1)")
+            ctx.cancel()
+            c.execute("INSERT INTO t VALUES (2)")
+        })
+    } catch (e: CancelledError) { caught = e.message() }
+    assertEq(caught, "cancelled")
+    let n = 0 as long
+    pool.with(fn(c: Connection) { n = c.queryValue("SELECT COUNT(*) FROM t") as long })
+    assertEq(n, 0 as long)                                       // rolled back when it came back
+    pool.close()
+    Dir.removeAll(path)
+}

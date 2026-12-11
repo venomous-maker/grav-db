@@ -277,12 +277,14 @@ namespace db {
         // The error with which the database itself ended the open transaction, savepoints
         // and all (a MySQL deadlock): until it is unwound there is no savepoint to go back to.
         private lostTo: DbError
-        constructor() { self.depth = 0; self.lostTo = null; }
+        // Set by within(): checked before each statement.
+        private ctx: Context
+        constructor() { self.depth = 0; self.lostTo = null; self.ctx = null; }
 
         // Whether `e`, raised inside a transaction, means the database rolled the whole
         // transaction back on its own (drivers say: a MySQL deadlock does, a PostgreSQL
         // error only marks it aborted, which a savepoint rollback repairs).
-        protected fn endsTransaction(e: DbError) -> bool { return false; }
+        protected fn endsTransaction(_e: DbError) -> bool { return false; }
         // Notes a statement's error: one that ended the transaction is kept, so the
         // rollbacks that follow skip the savepoints it took away and the error itself,
         // not a missing savepoint, is what the caller sees.
@@ -310,19 +312,88 @@ namespace db {
         protected fn borrow(sql: string) -> Statement { return self.prepare(sql); }
         // borrow, noting an error in preparing it as failed does a statement's.
         private fn lend(sql: string) -> Statement {
+            if (self.ctx != null) { self.ctx.check(); }
             try { return self.borrow(sql); } catch (e: Exception) { self.failed(e); throw e; }
+        }
+        // lend, ending `span` when it fails.
+        private fn lendIn(sql: string, span: Span) -> Statement {
+            try { return self.lend(sql); } catch (e: Exception) { Connection.traceFail(span, e); throw e; }
+        }
+
+        // ── tracing ────────────────────────────────────────────────────────────────
+        // Inside a span of Tracer.global(), a statement is a client span named by
+        // its first word ("SELECT", "INSERT"), with its SQL as written (arguments
+        // are not recorded). Null when nothing is recorded.
+        private static fn traced() -> bool {
+            let tr = Tracer.global();
+            return tr.isEnabled() && tr.currentSpan() != null;
+        }
+        private fn traceStart(sql: string) -> Span {
+            let tr = Tracer.global();
+            let op = Connection.operation(sql);
+            return tr.start(op == "" ? self.driver() : op + " " + self.driver(), "client")
+                .setAttribute("db.system.name", self.driver() == "postgres" ? "postgresql" : self.driver())
+                .setAttribute("db.operation.name", op)
+                .setAttribute("db.query.text", sql);
+        }
+        private static fn traceEnd(span: Span, rows: long) {
+            if (rows >= 0) { span.setAttribute("db.response.returned_rows", rows); }
+            span.end();
+        }
+        private static fn traceFail(span: Span, e: Exception) {
+            if (e is DbError) { span.setAttribute("db.response.status_code", (e as DbError).code); }
+            span.recordError(e);
+            span.end();
+        }
+        // The statement's first word, upper-cased ("" when it has none).
+        static fn operation(sql: string) -> string {
+            let i = 0;
+            let n = sql.length;
+            while (i < n && (sql[i] == ' ' || sql[i] == '\n' || sql[i] == '\t' || sql[i] == '\r' || sql[i] == '(')) { i += 1; }
+            let j = i;
+            while (j < n && Byte.isLetter(sql[j])) { j += 1; }
+            return Str.upper(sql[i..j]);
+        }
+
+        // ── deadlines and cancellation ─────────────────────────────────────────────
+        // Runs `body` with this connection, checking `ctx` before each statement it
+        // runs: once the context ends, the next statement throws its error
+        // (CancelledError, or TimeoutError for a deadline) instead of running. A
+        // statement already running is not cut short. The open transaction is
+        // left to the caller (Pool.with rolls it back when the connection comes
+        // back).
+        fn within(ctx: Context, body: fn(Connection)) {
+            ctx.check();
+            let before = self.ctx;
+            self.ctx = ctx;
+            try { body(self); } catch (e: Exception) { self.ctx = before; throw e; }
+            self.ctx = before;
         }
         protected fn done(st: Statement) { st.close(); }
 
         // Every row of `sql` run with `args`.
         fn query(sql: string, args: Array<any> = new Array<any>()) -> ResultSet {
+            if (Connection.traced()) { return self.tracedQuery(sql, args); }
             let st = self.lend(sql);
             try { let r = st.query(args); self.done(st); return r; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
         }
+        private fn tracedQuery(sql: string, args: Array<any>) -> ResultSet {
+            let span = self.traceStart(sql);
+            let st = self.lendIn(sql, span);
+            try { let r = st.query(args); self.done(st); Connection.traceEnd(span, r.size()); return r; }
+            catch (e: Exception) { self.done(st); self.failed(e); Connection.traceFail(span, e); throw e; }
+        }
         // The first row of `sql`, or null when it has none (no more rows are read).
         fn queryOne(sql: string, args: Array<any> = new Array<any>()) -> Row {
+            if (Connection.traced()) { return self.tracedQueryOne(sql, args); }
             let st = self.lend(sql);
             try { let r = st.queryOne(args); self.done(st); return r; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
+        }
+        private fn tracedQueryOne(sql: string, args: Array<any>) -> Row {
+            let span = self.traceStart(sql);
+            let st = self.lendIn(sql, span);
+            try { let r = st.queryOne(args); self.done(st); Connection.traceEnd(span, r == null ? 0 : 1); return r; }
+            catch (e: Exception) { self.done(st); self.failed(e); Connection.traceFail(span, e); throw e; }
         }
         // The first column of the first row (`SELECT COUNT(*) ...`), or null.
         fn queryValue(sql: string, args: Array<any> = new Array<any>()) -> any {
@@ -331,8 +402,15 @@ namespace db {
         }
         // Runs `sql` with `args`; the number of rows it changed.
         fn execute(sql: string, args: Array<any> = new Array<any>()) -> long {
+            if (Connection.traced()) { return self.tracedExecute(sql, args); }
             let st = self.lend(sql);
             try { let n = st.run(args); self.done(st); return n; } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
+        }
+        private fn tracedExecute(sql: string, args: Array<any>) -> long {
+            let span = self.traceStart(sql);
+            let st = self.lendIn(sql, span);
+            try { let n = st.run(args); self.done(st); Connection.traceEnd(span, -1); return n; }
+            catch (e: Exception) { self.done(st); self.failed(e); Connection.traceFail(span, e); throw e; }
         }
         // Runs `sql` once for each list of arguments in `rows`, all in one
         // transaction (a savepoint inside one), so either every row goes in or
@@ -340,11 +418,16 @@ namespace db {
         // sends an INSERT's rows as one multi-row INSERT, PostgreSQL pipelines them.
         fn executeMany(sql: string, rows: Array<Array<any>>) -> long {
             if (rows.isEmpty()) { return 0; }
-            self.begin();
-            let n = 0 as long;
-            try { n = self.batch(sql, rows); } catch (e: Exception) { self.failed(e); self.rollback(); throw e; }
-            self.commit();
-            return n;
+            let span: Span = null;
+            if (Connection.traced()) { span = self.traceStart(sql); span.setAttribute("db.operation.batch.size", rows.size()); }
+            try {
+                self.begin();
+                let n = 0 as long;
+                try { n = self.batch(sql, rows); } catch (e: Exception) { self.failed(e); self.rollback(); throw e; }
+                self.commit();
+                if (span != null) { Connection.traceEnd(span, -1); }
+                return n;
+            } catch (e: Exception) { if (span != null) { Connection.traceFail(span, e); } throw e; }
         }
         // Runs `sql` with each of `rows` (inside executeMany's transaction).
         protected fn batch(sql: string, rows: Array<Array<any>>) -> long {
@@ -361,8 +444,15 @@ namespace db {
         }
         // Calls `f` with each row of `sql` as it is read, without collecting them.
         fn each(sql: string, args: Array<any>, f: fn(Row)) {
+            if (Connection.traced()) { self.tracedEach(sql, args, f); return; }
             let st = self.lend(sql);
             try { st.each(args, f); self.done(st); } catch (e: Exception) { self.done(st); self.failed(e); throw e; }
+        }
+        private fn tracedEach(sql: string, args: Array<any>, f: fn(Row)) {
+            let span = self.traceStart(sql);
+            let st = self.lendIn(sql, span);
+            try { st.each(args, f); self.done(st); Connection.traceEnd(span, -1); }
+            catch (e: Exception) { self.done(st); self.failed(e); Connection.traceFail(span, e); throw e; }
         }
 
         // Runs `body` in a transaction: committed when it returns, rolled back when
@@ -449,6 +539,15 @@ namespace db {
         // A connection for this thread (waits while all are lent out); give it back with release().
         fn acquire() -> Connection {
             self.slots.acquire();
+            return self.take();
+        }
+        // The same, waiting no longer than `ctx` allows: its CancelledError or
+        // TimeoutError when it ends first.
+        fn acquire(ctx: Context) -> Connection {
+            self.slots.acquire(ctx);
+            return self.take();
+        }
+        private fn take() -> Connection {
             self.lock.lock();
             let c: Connection = null;
             while (!self.idle.isEmpty() && c == null) {
@@ -477,6 +576,14 @@ namespace db {
         fn with(body: fn(Connection)) {
             let c = self.acquire();
             try { body(c); } catch (e: Exception) { self.release(c); throw e; }
+            self.release(c);
+        }
+        // Lends a connection to `body` within `ctx`: the wait for one ends with the
+        // context, and so does every statement `body` has yet to run (see
+        // Connection.within). A transaction left open is rolled back.
+        fn with(ctx: Context, body: fn(Connection)) {
+            let c = self.acquire(ctx);
+            try { c.within(ctx, body); } catch (e: Exception) { self.release(c); throw e; }
             self.release(c);
         }
         // Connections opened so far.

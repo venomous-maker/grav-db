@@ -6,6 +6,27 @@ compiler versions it builds with.
 
 ## Unreleased
 
+### Requirements
+
+- Needs grav 1.17.0 or later (for `Context` and tracing).
+
+### Deadlines and cancellation
+
+- `Pool.acquire(ctx)` and `Pool.with(ctx, body)`: waiting for a connection ends
+  when the context does, and `with` checks the context before every statement
+  `body` runs, throwing its `CancelledError` or `TimeoutError` instead of
+  running the statement. A transaction left open is rolled back when the
+  connection comes back, as before.
+- `Connection.within(ctx, body)`: the same check on a connection of your own.
+
+### Tracing
+
+- Inside a span of `Tracer.global()`, statements are OpenTelemetry client spans
+  (`SELECT mysql`, `INSERT sqlite`) with `db.system.name`, `db.operation.name`,
+  `db.query.text` (never the arguments), rows returned, and the batch size of
+  `executeMany`; failures carry the database's error code.
+- `Connection.operation(sql)`: a statement's first word, upper-cased.
+
 ## 0.2.2 (2026-12-10)
 
 - A transaction the database ended itself (a MySQL deadlock, 1213; a lost
