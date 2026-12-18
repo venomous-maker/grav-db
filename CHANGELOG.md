@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.4.1 (2026-12-18)
+
 - `withSession(change, body, undo)`: a session change that is put back (a lock, foreign
   key checks off) does not stop the connection from reconnecting afterwards, as it did
   in 0.4.0; while `body` runs the connection is not replaced.
