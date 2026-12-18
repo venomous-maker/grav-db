@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.4.0 (2026-12-18)
+
 ### Security and correctness
 
 Issues #1 to #7, reported by @Steiner-254.
