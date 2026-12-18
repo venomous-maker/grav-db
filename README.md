@@ -185,8 +185,10 @@ further statements throw that error too. A `COMMIT` that fails rolls back.
 that the server is still there, and connects again if not. When SQL has changed
 its session (`SET ROLE`, a read-only mode, a temporary table), the new one would
 lack that, so its next use throws a `DbError` instead, unless `onConnect` says how
-to set it up: `db.onConnect = fn(c: Connection) { c.exec("SET ROLE app") }`. A pool
-makes a new connection with its factory. Changes made inside a function or a
+to set it up: `db.onConnect = fn(c: Connection) { c.exec("SET ROLE app") }`. For a
+change that you put back, `db.withSession(change, body, undo)` keeps the connection
+for as long as `body` runs, and lets it reconnect afterwards. A pool makes a new
+connection with its factory. Changes made inside a function or a
 procedure are not noticed.
 
 **Errors** are `DbError`s with the database's message, its `code` (SQLite's

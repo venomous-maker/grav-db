@@ -6,6 +6,12 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- `withSession(change, body, undo)`: a session change that is put back (a lock, foreign
+  key checks off) does not stop the connection from reconnecting afterwards, as it did
+  in 0.4.0; while `body` runs the connection is not replaced.
+- PostgreSQL: `SET LOCAL`, `SET CONSTRAINTS` and `set_config(..., true)`, which end with
+  the transaction, do not count as changes to the session.
+
 ## 0.4.0 (2026-12-18)
 
 ### Security and correctness

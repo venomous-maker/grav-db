@@ -486,7 +486,7 @@ namespace db {
     // A PostgreSQL connection's transaction: libpq knows its state from each answer.
     class PostgresTx extends TxState {
         private c: byte*                         // grav_pg_conn* (alive as long as its connection and statements)
-        constructor(c: byte*) { super(); self.c = c; %{ __atomic_add_fetch(&((grav_pg_conn*)c)->refs, 1, __ATOMIC_RELAXED); %}; }
+        constructor(c: byte*) { super(); self.localEnds = true; self.c = c; %{ __atomic_add_fetch(&((grav_pg_conn*)c)->refs, 1, __ATOMIC_RELAXED); %}; }
         destructor() { let c = self.c; %{ grav_pg_conn_unref((grav_pg_conn*)c); %}; }
         // 0 none, 1 busy, 2 open, 3 failed, 4 no connection.
         private fn status() -> int { let c = self.c; return %{ ((grav_pg_conn*)c)->pg ? grav_pg.transactionStatus(((grav_pg_conn*)c)->pg) : 4 %} as int; }
@@ -675,7 +675,7 @@ namespace db {
             self.lastUsedMs = now;
             if (self.checkIdleMs <= 0 || idle < self.checkIdleMs || !self.openFlag || self.source == "" || self.inTransaction()) { return; }
             if (self.ping()) { return; }
-            if (self.tx.begun || (self.tx.touched && self.onConnect == null)) {
+            if (self.tx.begun || self.tx.held > 0 || (self.tx.touched && self.onConnect == null)) {
                 self.close();
                 let e = new DbError("the server closed the connection while it was idle, and with it " +
                     (self.tx.begun ? "the open transaction" : "what SET and the like had changed") + ": open a new one (a Pool does), or set onConnect", 0, "");

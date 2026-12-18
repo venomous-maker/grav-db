@@ -389,3 +389,35 @@ test "a configured session is not replaced without a word (issue #4)" {
     pool.close()
     admin.close()
 }
+
+test "withSession: what is undone does not stop a reconnect; meanwhile nothing is lost" {
+    let admin = server()
+    if (admin == null) { return }
+    let drop = fn(c: PostgresConnection) { admin.queryValue("SELECT pg_terminate_backend(?)", [c.queryValue("SELECT pg_backend_pid()")]); Time.sleepMs(60) }
+    let open = fn() -> PostgresConnection { let c = server(); c.checkIdleMs = 30; return c }
+    let c = open()
+    let got = ""
+    c.withSession(fn() { got = "${c.queryValue("SELECT pg_try_advisory_lock(77)")}" }, fn() { c.queryValue("SELECT 1") }, fn() { c.queryValue("SELECT pg_advisory_unlock(77)") })
+    assert(got == "1" || got == "true", got)
+    c.transaction(fn() {                                            // settings of the transaction alone
+        c.exec("SET LOCAL statement_timeout = 5000; SET CONSTRAINTS ALL DEFERRED")
+        c.queryValue("SELECT set_config('app.tenant', '7', true)")
+    })
+    drop(c)
+    assertEq(c.queryValue("SELECT 2") as long, 2 as long)
+    assertEq(c.reconnects, 1)
+    // dropped while it holds the lock: an error, not a new session without it
+    let why = ""
+    try {
+        c.withSession(fn() { c.queryValue("SELECT pg_try_advisory_lock(77)") }, fn() { drop(c); c.queryValue("SELECT 1") }, fn() {})
+    } catch (e: DbError) { why = e.message() }
+    assert(Str.contains(why, "the server closed the connection"), why)
+    // what the body changes itself still counts
+    let d = open()
+    d.withSession(fn() { d.exec("SET statement_timeout = 5000") }, fn() { d.exec("SET statement_timeout = 5000") }, fn() {})
+    drop(d)
+    let failed = false
+    try { d.queryValue("SELECT 1") } catch (e: DbError) { failed = true }
+    assert(failed)
+    admin.close()
+}

@@ -264,6 +264,10 @@ namespace db {
         // Whether SQL has changed the session (SET, a temporary table, LISTEN, ...): a new
         // connection would not have that.
         public touched: bool = false
+        // How many withSession() calls are running: what they set must not be lost meanwhile.
+        public held: int = 0
+        // Whether SET LOCAL is the transaction's own setting (PostgreSQL; in MySQL it is the session's).
+        public localEnds: bool = false
         // Whether SQL of the program's own (not begin()) has opened a transaction, or
         // turned autocommit off.
         public begun: bool = false
@@ -303,6 +307,10 @@ namespace db {
                          "TRUNCATE", "ANALYZE", "VACUUM", "OPTIMIZE", "COMMENT", "GRANT", "REVOKE", "REINDEX", "REFRESH", "SAVEPOINT", "RELEASE": {}
                     case "SELECT", "WITH", "VALUES", "CREATE": {
                         let t = Str.lower(part);
+                        if (op != "CREATE" && Str.contains(t, "set_config") && !Str.contains(t, "_lock")) {
+                            let packed = Str.replace(t, " ", "");            // (its third argument true: until the transaction ends)
+                            if (Str.count(packed, ",true)") >= Str.count(packed, "set_config(")) { continue; }
+                        }
                         for (w in op == "CREATE" ? ["temp", "temp"] : ["set_config", "_lock"]) { if (Str.contains(t, w)) { self.touched = true; } }
                         if (Str.contains(t, ":=") || Str.contains(t, "into @")) { self.touched = true; }
                     }
@@ -310,6 +318,10 @@ namespace db {
                     case "BEGIN", "START": self.begun = true
                     case "": { if (Str.trim(part) != "") { self.touched = true; } }   // (a comment first: who knows)
                     default: {
+                        if (op == "SET") {                                   // (these end with the transaction)
+                            let what = Str.trimStart(Str.lower(Str.trim(part))[3..]);
+                            if (Str.startsWith(what, "constraints ") || (self.localEnds && Str.startsWith(what, "local "))) { continue; }
+                        }
                         self.touched = true;
                         if (op == "SET" && Str.contains(Str.lower(part), "autocommit")) { self.manual = true; }
                     }
@@ -614,6 +626,25 @@ namespace db {
             self.tx.clear();
             if (!open || !self.isOpen()) { return; }
             try { self.control("ROLLBACK"); } catch (e: Exception) { self.close(); }
+        }
+        // Runs `body` between `change`, which sets something on the session, and `undo`, which
+        // puts it back: a lock taken and released, checks switched off and on. Meanwhile the
+        // connection is not replaced by a new one, should the server drop it; afterwards it
+        // counts as unchanged by those two, and reconnects as before.
+        //   db.withSession(fn() { db.exec("SET FOREIGN_KEY_CHECKS = 0") }, load, fn() { db.exec("SET FOREIGN_KEY_CHECKS = 1") })
+        fn withSession(change: fn(), body: fn(), undo: fn()) {
+            let tx = self.tx;
+            let was = tx.touched;
+            tx.held += 1;
+            try {
+                change();
+                tx.touched = was;
+                try { body(); } finally {
+                    let now = tx.touched;                                 // (body's own changes stay)
+                    undo();
+                    tx.touched = now;
+                }
+            } finally { tx.held -= 1; }
         }
         // Whether a transaction is open.
         fn inTransaction() -> bool { return self.tx.depth > 0; }
