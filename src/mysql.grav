@@ -145,6 +145,12 @@ namespace db {
     static void grav_my_conn_unref(grav_my_conn* c) {
         if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) { grav_my_conn_close(c); free(c); }
     }
+    /* Whether the server still has the transaction: a savepoint outside one is gone as
+       soon as it is made. (An error's answer does not say, and only one of the client
+       libraries has a call for it.) */
+    static int grav_my_in_tx(void* m) {
+        return grav_my.real_query(m, "SAVEPOINT grav_alive", 20) == 0 && grav_my.real_query(m, "RELEASE SAVEPOINT grav_alive", 28) == 0;
+    }
     /* Reads and drops the results after the first one (a CALL's status, a
        multi-statement's rest): 0, or the error number of the one that failed. */
     static unsigned int grav_my_drain(void* m) {
@@ -537,6 +543,26 @@ namespace db {
         }
     }
 
+    // A MySQL connection's transaction.
+    class MySqlTx extends TxState {
+        private c: byte*                         // grav_my_conn* (alive as long as its connection and statements)
+        constructor(c: byte*) { super(); self.c = c; %{ __atomic_add_fetch(&((grav_my_conn*)c)->refs, 1, __ATOMIC_RELAXED); %}; }
+        destructor() { let c = self.c; %{ grav_my_conn_unref((grav_my_conn*)c); %}; }
+        fn open() -> bool { return (self.depth > 0 && self.lostTo == null) || self.begun || self.manual; }
+        // A deadlock (1213, like any error of SQLSTATE class 40) rolls back the whole
+        // transaction; so does losing the connection (2006 server gone, 2013 lost during
+        // a query). For others that may have, the server is asked: a row changed since the
+        // snapshot (1020: MariaDB 11.6.2 and later roll back), a lock wait timeout (1205:
+        // only with innodb_rollback_on_timeout), a full lock table (1206), a failed commit
+        // or rollback (1180, 1181).
+        fn ended(e: DbError) -> bool {
+            if (e.code == 1213 || e.code == 2006 || e.code == 2013 || Str.startsWith(e.state, "40")) { return true; }
+            if (e.code != 1020 && e.code != 1205 && e.code != 1206 && e.code != 1180 && e.code != 1181) { return false; }
+            let c = self.c;
+            return %{ !((grav_my_conn*)c)->m || !grav_my_in_tx(((grav_my_conn*)c)->m) %} as bool;
+        }
+    }
+
     // A connection to a MySQL or MariaDB server (see Connection for what it can do).
     class MySqlConnection extends Connection {
         private c: byte*                         // grav_my_conn*
@@ -552,11 +578,16 @@ namespace db {
         // answers (MySQL drops connections idle past its wait_timeout, 8 hours by
         // default), and reconnects when it does not; 0 never checks.
         public checkIdleMs: long = 30000
+        // Sets up the session (SET ROLE, sql_mode, ...) when it has reconnected. Without it,
+        // a connection whose session SQL has changed does not reconnect: its next use throws
+        // a DbError. (A Pool needs none: it opens new ones with its factory.)
+        public onConnect: fn(Connection) = null
         // How many times it has reconnected.
         public reconnects: int = 0
 
         constructor(c: byte*, url: string) {
             super();
+            self.tx = new MySqlTx(c);
             self.c = c;
             self.url = url;
             self.cache = new HashMap<string, MySqlStatement>();
@@ -573,7 +604,8 @@ namespace db {
 
         // A new statement for `sql` (yours to run and close).
         fn prepare(sql: string) -> Statement { return self.make(sql); }
-        fn exec(sql: string) {
+        fn exec(sql: string) { self.tx.check(); self.control(sql); self.tx.note(sql); }
+        protected fn control(sql: string) {
             self.revive();
             let m = self.handle();
             let code = %{ grav_my.real_query(m, sql, (unsigned long)grav_str_len(sql)) ? grav_my.errnum(m) : 0 %} as int;
@@ -583,7 +615,7 @@ namespace db {
                              if (r) grav_my.free_result(r);
                              e ? e : grav_my_drain(m); }) %} as int;
             }
-            if (code != 0) { throw self.error(sql); }
+            if (code != 0) { let e = self.error(sql); self.tx.failed(e); throw e; }
         }
         fn lastInsertId() -> long { let m = self.handle(); return %{ (long long)grav_my.insert_id(m) %} as long; }
         // Rows the last INSERT, UPDATE or DELETE matched.
@@ -593,6 +625,15 @@ namespace db {
         // Whether the server still answers (a connection idle for long may have been dropped).
         fn ping() -> bool { let m = self.handle(); return %{ grav_my.ping(m) == 0 %} as bool; }
         fn isOpen() -> bool { return self.openFlag; }
+        // For a pool: closed when it has been idle for checkIdleMs and the server is gone.
+        fn usable() -> bool {
+            if (!self.openFlag) { return false; }
+            let now = Time.monotonicMs();
+            if (self.checkIdleMs <= 0 || now - self.lastUsedMs < self.checkIdleMs) { return true; }
+            if (!self.ping()) { self.close(); return false; }
+            self.lastUsedMs = now;
+            return true;
+        }
         fn driver() -> string { return "mysql"; }
         // `name` as a quoted identifier: `name`.
         fn quote(name: string) -> string { return "`" + (Str.indexOf(name, "`") < 0 ? name : Str.replace(name, "`", "``")) + "`"; }
@@ -624,12 +665,6 @@ namespace db {
         }
         protected fn done(st: Statement) {}
         protected fn beginSql() -> string { return "START TRANSACTION"; }
-        // A deadlock (1213) rolls back the whole transaction; so does losing the
-        // connection (2006 server gone, 2013 lost during a query). A lock wait timeout
-        // (1205) undoes only the statement, unless innodb_rollback_on_timeout is set.
-        protected fn endsTransaction(e: DbError) -> bool {
-            return e.code == 1213 || e.code == 2006 || e.code == 2013;
-        }
         // An INSERT's rows go as multi-row INSERTs; other statements one by one.
         protected fn batch(sql: string, rows: Array<Array<any>>) -> long {
             let st = self.borrow(sql) as MySqlStatement;
@@ -640,24 +675,35 @@ namespace db {
             self.revive();
             self.handle();
             let c = self.c;
-            return new MySqlStatement(sql, %{ grav_my_stmt_new((grav_my_conn*)c, sql) %} as byte*);
+            let st = new MySqlStatement(sql, %{ grav_my_stmt_new((grav_my_conn*)c, sql) %} as byte*);
+            st.__tx = self.tx;
+            self.tx.note(sql);
+            return st;
         }
         private fn error(sql: string) -> DbError { return MySql.error(self.handle(), sql); }
         // Before a use: when it has been idle a while (and holds no transaction, which a
         // new connection could not carry on), checks the server still answers, and when
         // it does not, connects again in place. Statements made on it keep working: they
-        // reach the server through the same connection record.
+        // reach the server through the same connection record. A session that SQL has
+        // changed (SET ROLE, a read-only mode, BEGIN) is not replaced without a word: the
+        // new one would have none of that. Then onConnect sets it up again, or this throws.
         private fn revive() {
             let now = Time.monotonicMs();
             let idle = now - self.lastUsedMs;
             self.lastUsedMs = now;
             if (self.checkIdleMs <= 0 || idle < self.checkIdleMs || !self.openFlag || self.options == null || self.inTransaction()) { return; }
             if (self.ping()) { return; }
+            if (self.tx.begun || self.tx.manual || (self.tx.touched && self.onConnect == null)) {
+                self.close();
+                throw new DbError("the server closed the connection while it was idle, and with it " +
+                    (self.tx.begun || self.tx.manual ? "the open transaction" : "what SET and the like had changed") + ": open a new one (a Pool does), or set onConnect", 2006, "");
+            }
             let fresh = MySql.handshake(self.options);
             let c = self.c;
             %{ grav_my_conn* k = (grav_my_conn*)c; if (k->m) grav_my.close(k->m); k->m = fresh; %};
             self.reconnects += 1;
             self.lastUsedMs = Time.monotonicMs();
+            if (self.onConnect != null) { try { self.onConnect(self); } catch (e: Exception) { self.close(); throw e; } }
         }
         private fn handle() -> byte* {
             if (!self.openFlag) { throw new StateError("the MySQL connection to " + self.url + " is closed"); }
@@ -784,6 +830,7 @@ namespace db {
         }
         private fn connection() -> byte* {
             if (self.closed) { throw new StateError("the statement is closed: " + self.sql); }
+            if (self.__tx.lostTo != null) { self.__tx.check(); }
             let h = self.h;
             let m = %{ ((grav_my_stmt*)h)->c->m %} as byte*;
             if (m == null) { throw new StateError("the statement's MySQL connection is closed: " + self.sql); }
@@ -863,7 +910,7 @@ namespace db {
             self.drain(m);
         }
         private fn drain(m: byte*) { if (%{ grav_my_drain(m) %} as int != 0) { throw self.error(m); } }
-        private fn error(m: byte*) -> DbError { return MySql.error(m, self.sql); }
+        private fn error(m: byte*) -> DbError { let e = MySql.error(m, self.sql); self.__tx.failed(e); return e; }
         private fn columns(r: byte*) -> Columns {
             let n = %{ (int)grav_my.num_fields(r) %} as int;
             let f = %{ grav_my.fetch_fields(r) %} as byte*;

@@ -269,6 +269,7 @@ test "a connection the server dropped while idle reconnects on its next use" {
     let db = server()
     if (db == null) { return }
     db.checkIdleMs = 500
+    db.onConnect = fn(_c: Connection) {}                            // (the SETs below are for this session only)
     // The server closes this session after a second without a query (a short wait_timeout).
     db.exec("SET SESSION wait_timeout = 1")
     let before = db.queryValue("SELECT CONNECTION_ID()") as long
@@ -334,4 +335,100 @@ test "a deadlock reaches the caller as itself, savepoints and all" {
     assertEq(last.queryValue("SELECT CAST(SUM(v) AS SIGNED) FROM gdb_dl") as long, 2 as long)   // (the survivor's two; SUM of INT is DECIMAL)
     last.exec("DROP TABLE gdb_dl")
     last.close()
+}
+
+test "a row changed since the snapshot (1020) ends the transaction (issues #6 and #7)" {
+    let a = server()
+    if (a == null) { return }
+    let b = server()
+    let version = a.serverVersion()
+    let on = Str.contains(version, "MariaDB") && a.query("SHOW VARIABLES LIKE 'innodb_snapshot_isolation'").size() > 0
+    a.exec("DROP TABLE IF EXISTS gdb_acc, gdb_stats; CREATE TABLE gdb_acc (id INT PRIMARY KEY, bal INT); CREATE TABLE gdb_stats (id INT PRIMARY KEY, n INT); " +
+           "INSERT INTO gdb_acc VALUES (1, 100), (2, 0); INSERT INTO gdb_stats VALUES (1, 0)")
+    if (on) { a.exec("SET innodb_snapshot_isolation = ON") }
+    let st = a.prepare("UPDATE gdb_acc SET bal = bal + 100 WHERE id = 2")
+    let inner = 0
+    let refused = 0
+    let outer = 0
+    try {
+        a.transaction(fn() {
+            a.queryValue("SELECT bal FROM gdb_acc WHERE id = 1")
+            a.execute("UPDATE gdb_acc SET bal = bal - 100 WHERE id = 1")
+            b.execute("UPDATE gdb_stats SET n = n + 1 WHERE id = 1")
+            try { a.transaction(fn() { a.execute("UPDATE gdb_stats SET n = n + 1 WHERE id = 1") }) } catch (e: DbError) { inner = e.code }
+            try { a.execute("UPDATE gdb_acc SET bal = bal + 100 WHERE id = 2") } catch (e: DbError) { refused = e.code }
+            if (on) { try { st.run([]) } catch (e: DbError) { refused += 1 } }
+        })
+    } catch (e: DbError) { outer = e.code }
+    let sum = a.queryValue("SELECT CAST(SUM(bal) AS SIGNED) FROM gdb_acc") as long
+    assertEq(sum, 100 as long)                                      // (200 before: money from nothing)
+    if (on) { assertEq("${inner} ${refused} ${outer}", "1020 1021 1020") }
+    a.exec("DROP TABLE gdb_acc, gdb_stats")
+    a.close()
+    b.close()
+}
+
+test "errors that leave the transaction open are still tolerated" {
+    let a = server()
+    if (a == null) { return }
+    let b = server()
+    a.exec("DROP TABLE IF EXISTS gdb_tol; CREATE TABLE gdb_tol (id INT PRIMARY KEY, n INT); INSERT INTO gdb_tol VALUES (1, 0), (2, 0)")
+    a.exec("SET innodb_lock_wait_timeout = 1")
+    let codes = new Array<int>()
+    b.transaction(fn() {
+        b.execute("UPDATE gdb_tol SET n = 5 WHERE id = 2")
+        a.transaction(fn() {
+            a.execute("UPDATE gdb_tol SET n = 1 WHERE id = 1")
+            try { a.execute("INSERT INTO gdb_tol VALUES (1, 1)") } catch (e: DbError) { codes.push(e.code) }
+            try { a.execute("UPDATE gdb_tol SET n = 1 WHERE id = 2") } catch (e: DbError) { codes.push(e.code) }   // lock wait timeout
+            a.execute("INSERT INTO gdb_tol VALUES (3, 3)")
+        })
+    })
+    assertEq(codes.toString(), "[1062, 1205]")
+    assertEq(a.query("SELECT id, n FROM gdb_tol ORDER BY id").toString(), "[{id: 1, n: 1}, {id: 2, n: 5}, {id: 3, n: 3}]")
+    assertEq(a.insert("INSERT IGNORE INTO gdb_tol VALUES (1, 1)"), 0 as long)
+    a.exec("DROP TABLE gdb_tol")
+    a.close()
+    b.close()
+}
+
+test "a configured session is not replaced without a word (issue #4)" {
+    let admin = server()
+    if (admin == null) { return }
+    let drop = fn(c: MySqlConnection) { admin.exec("KILL ${c.queryValue("SELECT CONNECTION_ID()")}"); Time.sleepMs(60) }
+    let open = fn() -> MySqlConnection { let c = server(); c.checkIdleMs = 30; return c }
+    let readOnly = "SET SESSION TRANSACTION READ ONLY"
+    let asked = "SELECT @@session.transaction_read_only"
+    let c = open()
+    c.exec(readOnly)
+    drop(c)
+    let code = 0
+    try { c.queryValue(asked) } catch (e: DbError) { code = e.code }
+    assertEq(code, 2006)
+    assert(!c.isOpen())
+    let hook = open()
+    hook.onConnect = fn(x: Connection) { x.exec(readOnly) }
+    hook.exec(readOnly)
+    drop(hook)
+    assertEq(hook.queryValue(asked) as long, 1 as long)
+    hook.exec("SET autocommit = 0")
+    drop(hook)
+    let why = ""
+    try { hook.exec("COMMIT") } catch (e: DbError) { why = e.message() }
+    assert(Str.contains(why, "the open transaction"), why)
+    let last: MySqlConnection = null
+    let pool = new Pool(1, fn() -> Connection { let x = open(); x.exec(readOnly); last = x; return x })
+    pool.with(fn(x: Connection) { assertEq(x.queryValue(asked) as long, 1 as long) })
+    drop(last)
+    pool.with(fn(x: Connection) { assertEq(x.queryValue(asked) as long, 1 as long) })
+    assertEq(pool.opened(), 2)
+    pool.close()
+    // a transaction begun in SQL does not outlive its loan
+    admin.exec("DROP TABLE IF EXISTS gdb_left; CREATE TABLE gdb_left (n INT)")
+    let one = new Pool(1, fn() -> Connection => server())
+    one.with(fn(x: Connection) { x.exec("START TRANSACTION"); x.execute("INSERT INTO gdb_left VALUES (1)") })
+    one.with(fn(x: Connection) { assertEq(x.queryValue("SELECT COUNT(*) FROM gdb_left") as long, 0 as long) })
+    one.close()
+    admin.exec("DROP TABLE gdb_left")
+    admin.close()
 }

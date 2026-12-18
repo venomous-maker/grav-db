@@ -323,3 +323,73 @@ test "a pool's wait ends with the context, and an open transaction is rolled bac
     pool.close()
     Dir.removeAll(path)
 }
+
+test "insert: the row's own id, or 0 when it inserted none (issue #1)" {
+    let c = Sqlite.open(":memory:")
+    c.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT); CREATE TABLE log (id INTEGER PRIMARY KEY, t TEXT)")
+    let upsert = "INSERT INTO users (email, name) VALUES (?, ?) ON CONFLICT(email) DO UPDATE SET name = excluded.name"
+    assertEq(c.insert(upsert + " RETURNING id", ["mallory", "M"]), 1 as long)
+    assertEq(c.insert(upsert, ["bob", "B"]), 2 as long)
+    assertEq(c.insert(upsert + " RETURNING id", ["mallory", "M2"]), 1 as long)    // (2, Bob's, before)
+    assertEq(c.insert(upsert, ["mallory", "M3"]), 0 as long)
+    assertEq(c.insert("INSERT OR IGNORE INTO users (email) VALUES (?)", ["mallory"]), 0 as long)
+    assertEq(c.insert("INSERT INTO users (email) VALUES (?) ON CONFLICT DO NOTHING RETURNING id", ["bob"]), 0 as long)
+    assertEq(c.lastInsertId(), 2 as long)                          // the last INSERT's that did
+    let failed = false
+    try { c.insert("INSERT INTO users (email) VALUES (?)", ["bob"]) } catch (e: DbError) { failed = true }
+    assert(failed)
+    assertEq(c.lastInsertId(), 2 as long)
+    assertEq(c.insert("INSERT INTO log (t) VALUES (?)", ["x"]), 1 as long)
+    assertEq(c.queryValue("SELECT name FROM users WHERE email = 'mallory'") as string, "M3")
+    c.close()
+}
+
+test "a COMMIT that fails leaves nothing behind (issue #3)" {
+    let path = "/tmp/gdb_busy_${Process.pid()}.db"
+    new File(path).delete()
+    let pool = new Pool(3, fn() -> Connection { let c = Sqlite.open(path); c.setBusyTimeout(50); return c })
+    pool.with(fn(c: Connection) { c.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT); INSERT INTO orders (item) VALUES ('a'), ('b')") })
+    let why = ""
+    pool.with(fn(reader: Connection) {
+        reader.each("SELECT id FROM orders", [], fn(r: Row) {      // holds its lock while the rows are read
+            if (r.getInt("id") != 1) { return }
+            try { pool.with(fn(c: Connection) { c.transaction(fn() { c.execute("INSERT INTO orders (item) VALUES ('lost')") }) }) }
+            catch (e: DbError) { why = e.message() }
+        })
+    })
+    assertEq(why, "database is locked")
+    for (i in 0..3) { pool.with(fn(c: Connection) { assert(!c.transactionOpen()); c.transaction(fn() { c.insert("INSERT INTO orders (item) VALUES ('ok')") }) }) }
+    let fresh = Sqlite.open(path)
+    assertEq(fresh.queryValue("SELECT COUNT(*) FROM orders") as long, 5 as long)
+    fresh.close()
+    // one left open by SQL of its own is rolled back too
+    pool.with(fn(c: Connection) { c.exec("BEGIN"); c.execute("DELETE FROM orders") })
+    pool.with(fn(c: Connection) { assertEq(c.queryValue("SELECT COUNT(*) FROM orders") as long, 5 as long) })
+    pool.close()
+    new File(path).delete()
+}
+
+test "nothing runs once the database has ended the transaction (issue #6)" {
+    let c = Sqlite.open(":memory:")
+    c.exec("CREATE TABLE coupons (code TEXT UNIQUE); CREATE TABLE credits (amount INT); INSERT INTO coupons VALUES ('USED')")
+    let st = c.prepare("INSERT INTO credits VALUES (1)")
+    let refused = 0
+    let why = ""
+    try {
+        c.transaction(fn() {
+            try { c.execute("INSERT OR ROLLBACK INTO coupons VALUES (?)", ["USED"]) } catch (e: DbError) {  // tolerated
+            }
+            let more: Array<fn()> = [fn() { c.execute("INSERT INTO credits VALUES (100)") }, fn() { c.exec("INSERT INTO credits VALUES (100)") },
+                                     fn() { c.insert("INSERT INTO credits VALUES (100)") }, fn() { st.run([]) },
+                                     fn() { c.transaction(fn() { c.execute("INSERT INTO credits VALUES (100)") }) }]
+            for (f in more) { try { f() } catch (e: DbError) { refused += 1 } }
+        })
+    } catch (e: DbError) { why = e.message() }
+    assertEq(refused, 5)
+    assertEq(why, "the database rolled the transaction back, so nothing in it was saved: UNIQUE constraint failed: coupons.code")
+    assertEq(c.queryValue("SELECT COUNT(*) FROM credits") as long, 0 as long)
+    c.transaction(fn() { st.run([]) })                              // and afterwards it works again
+    assertEq(c.queryValue("SELECT COUNT(*) FROM credits") as long, 1 as long)
+    st.close()
+    c.close()
+}

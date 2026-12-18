@@ -60,6 +60,7 @@ namespace db {
     enum { GRAV_SQ_OK = 0, GRAV_SQ_ROW = 100, GRAV_SQ_DONE = 101 };
     #define GRAV_SQ_STATIC ((void (*)(void*))0)              /* the value outlives the statement's use of it */
 
+    static void (*grav_sq_set_rowid)(sqlite3*, long long);   /* (3.18 and later) */
     static void grav_sq_load(void) {
         static const char* const names[] = { "libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", "libsqlite3.0.dylib", 0 };
         void* h = 0;
@@ -84,6 +85,7 @@ namespace db {
         GRAV_SQ_FN(busy_timeout, "sqlite3_busy_timeout"); GRAV_SQ_FN(libversion, "sqlite3_libversion");
         GRAV_SQ_FN(get_autocommit, "sqlite3_get_autocommit");
     #undef GRAV_SQ_FN
+        *(void**)(&grav_sq_set_rowid) = dlsym(h, "sqlite3_set_last_insert_rowid");
         void** all = (void**)&grav_sq;
         grav_sq_ok = 1;
         for (size_t i = 0; i < sizeof grav_sq / sizeof(void*); i++) if (!all[i]) grav_sq_ok = 0;
@@ -186,6 +188,15 @@ namespace db {
         }
     }
 
+    // An SQLite connection's transaction: SQLite says itself whether one is open. (Some
+    // errors, a full disk or an interrupt, make it roll the transaction back.)
+    class SqliteTx extends TxState {
+        public db: byte*                         // null once closed
+        constructor(db: byte*) { super(); self.db = db; }
+        fn open() -> bool { let db = self.db; return db != null && %{ grav_sq.get_autocommit((sqlite3*)db) %} as int == 0; }
+        fn ended(_e: DbError) -> bool { return !self.open(); }
+    }
+
     // A connection to an SQLite database (see Connection for what it can do).
     class SqliteConnection extends Connection {
         private db: byte*                        // sqlite3*
@@ -197,6 +208,7 @@ namespace db {
 
         constructor(db: byte*, path: string) {
             super();
+            self.tx = new SqliteTx(db);
             self.db = db;
             self.path = path;
             self.cache = new HashMap<string, SqliteStatement>();
@@ -208,7 +220,8 @@ namespace db {
 
         // A new statement for `sql` (yours to run and close).
         fn prepare(sql: string) -> Statement { return self.make(sql); }
-        fn exec(sql: string) {
+        fn exec(sql: string) { self.tx.check(); self.control(sql); }
+        protected fn control(sql: string) {
             self.need();
             let db = self.db;
             let err: byte* = null;
@@ -217,7 +230,9 @@ namespace db {
                 let why = %{ grav_sq_copy(err ? (const char*)err : grav_sq.errmsg((sqlite3*)db), -1) %} as string;
                 let code = %{ grav_sq.extended_errcode((sqlite3*)db) %} as int;
                 %{ if (err) grav_sq.free(err); %};
-                throw new DbError(why, code, sql);
+                let e = new DbError(why, code, sql);
+                self.tx.failed(e);
+                throw e;
             }
         }
         fn lastInsertId() -> long { self.need(); let db = self.db; return %{ grav_sq.last_insert_rowid((sqlite3*)db) %} as long; }
@@ -225,13 +240,7 @@ namespace db {
         fn changes() -> long { self.need(); let db = self.db; return %{ grav_sq.changes((sqlite3*)db) %} as long; }
         fn isOpen() -> bool { return self.openFlag; }
         fn driver() -> string { return "sqlite"; }
-        // Some errors (disk full, I/O, out of memory, an interrupt) make SQLite roll the
-        // transaction back itself: then it is back in autocommit mode.
-        protected fn endsTransaction(e: DbError) -> bool {
-            if (!self.openFlag) { return true; }
-            let db = self.db;
-            return %{ grav_sq.get_autocommit((sqlite3*)db) %} as int != 0;
-        }
+        protected fn insertWith(st: Statement, args: Array<any>) -> long { return (st as SqliteStatement).insert(args); }
         // How long (ms) to wait for another connection's lock before failing.
         fn setBusyTimeout(ms: int) { self.need(); let db = self.db; %{ grav_sq.busy_timeout((sqlite3*)db, ms); %}; }
         fn close() {
@@ -240,6 +249,7 @@ namespace db {
             for (st in self.cache.values()) { st.close(); }
             self.cache.clear();
             for (i in 0..16) { self.recent[i] = null; }
+            (self.tx as SqliteTx).db = null;
             let db = self.db;
             %{ grav_sq.close_v2((sqlite3*)db); %};        // (statements still held elsewhere keep it until they close)
         }
@@ -285,7 +295,9 @@ namespace db {
             let rc = %{ grav_sq.prepare_v2((sqlite3*)db, sql, -1, (sqlite3_stmt**)&h, 0) %} as int;
             if (rc != 0) { throw self.error(sql); }
             if (h == null) { throw new DbError("no statement in the SQL (only comments or blanks)", 0, sql); }
-            return new SqliteStatement(sql, h, db);
+            let st = new SqliteStatement(sql, h, db);
+            st.__tx = self.tx;
+            return st;
         }
         private fn error(sql: string) -> DbError {
             let db = self.db;
@@ -329,6 +341,25 @@ namespace db {
             self.finish(false);
             let db = self.db;
             return %{ grav_sq.changes((sqlite3*)db) %} as long;
+        }
+        // Runs it as insert() does: its first row's first column with a RETURNING clause,
+        // else the rowid it gave. SQLite's own last rowid is the connection's, from any
+        // earlier statement: it is cleared first, so that it can only be this one's.
+        fn insert(args: Array<any>) -> long {
+            self.start(args);
+            let st = self.st;
+            let db = self.db;
+            let before = %{ grav_sq.last_insert_rowid((sqlite3*)db) %} as long;
+            %{ if (grav_sq_set_rowid) grav_sq_set_rowid((sqlite3*)db, 0); %};
+            let rc = %{ grav_sq.step((sqlite3_stmt*)st) %} as int;
+            let returned = rc == 100 ? %{ grav_sq.column_int64((sqlite3_stmt*)st, 0) %} as long : 0 as long;
+            while (rc == 100) { rc = %{ grav_sq.step((sqlite3_stmt*)st) %} as int; }
+            let err = self.finish(rc != 101);
+            let id = %{ grav_sq.last_insert_rowid((sqlite3*)db) %} as long;
+            if (id == 0) { %{ if (grav_sq_set_rowid) grav_sq_set_rowid((sqlite3*)db, before); %}; }   // (lastInsertId() still answers for the last INSERT)
+            if (err != null) { throw err; }
+            if (%{ grav_sq.column_count((sqlite3_stmt*)st) %} as int > 0) { return returned; }
+            return %{ !grav_sq_set_rowid && grav_sq.changes((sqlite3*)db) == 0 %} as bool ? 0 : id;
         }
         fn query(args: Array<any>) -> ResultSet {
             self.start(args);
@@ -384,6 +415,7 @@ namespace db {
         // Binds `args` to the `?`s (their count must match).
         private fn start(args: Array<any>) {
             if (self.closed) { throw new StateError("the statement is closed: " + self.sql); }
+            if (self.__tx.lostTo != null) { self.__tx.check(); }
             let st = self.st;
             let want = %{ grav_sq.bind_parameter_count((sqlite3_stmt*)st) %} as int;
             if (args.size() != want) {
@@ -432,6 +464,7 @@ namespace db {
                                   %{ grav_sq.extended_errcode((sqlite3*)db) %} as int, self.sql);
             }
             %{ grav_sq.reset((sqlite3_stmt*)st); %};
+            if (failed) { self.__tx.failed(err); }
             return err;
         }
         private fn columns() -> Columns {

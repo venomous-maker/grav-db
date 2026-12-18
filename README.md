@@ -145,10 +145,10 @@ each value, converting where it fits (a DECIMAL's `"42"` into an `int`, MySQL's
 a generic `Repository<T>`, `reflect(T)` is the model class.
 
 **Writing.** `execute(sql, args)` returns the rows changed, `insert(sql, args)`
-the new row's id, `exec(sql)` runs a script of statements without arguments.
-PostgreSQL has no last insert id: `insert` returns the first column of the
-first row when the SQL has a `RETURNING` clause (`... RETURNING id`, one round
-trip), else `lastval()` (the last value this session took from a sequence: a
+the new row's id (0 when it inserted none, as with `ON CONFLICT DO NOTHING`), `exec(sql)` runs a script of statements without arguments.
+With a `RETURNING` clause (`... RETURNING id`; SQLite and PostgreSQL) `insert`
+returns the first column of the first row: use one for an upsert that may update
+a row. PostgreSQL has no last insert id: without the clause it is `lastval()` (the last value this session took from a sequence: a
 SERIAL or IDENTITY column).
 
 **Many rows.** `executeMany(sql, rows)` runs `sql` once for each list of
@@ -175,7 +175,19 @@ another query can run inside it.
 **Transactions.** `transaction(fn)` commits when the function returns and rolls
 back when it throws (the exception goes on). A transaction inside another is a
 savepoint: only its own changes are undone. `begin()`, `commit()`,
-`rollback()` and `inTransaction()` do it by hand.
+`rollback()` and `inTransaction()` do it by hand. A transaction that cannot be
+saved throws, even when the error that spoiled it was caught: in PostgreSQL after
+any failed statement (put one that may fail in a `transaction` of its own), and
+anywhere once the database has rolled it back itself (a deadlock), when its
+further statements throw that error too. A `COMMIT` that fails rolls back.
+
+**Reconnecting.** A MySQL or PostgreSQL connection idle for `checkIdleMs` checks
+that the server is still there, and connects again if not. When SQL has changed
+its session (`SET ROLE`, a read-only mode, a temporary table), the new one would
+lack that, so its next use throws a `DbError` instead, unless `onConnect` says how
+to set it up: `db.onConnect = fn(c: Connection) { c.exec("SET ROLE app") }`. A pool
+makes a new connection with its factory. Changes made inside a function or a
+procedure are not noticed.
 
 **Errors** are `DbError`s with the database's message, its `code` (SQLite's
 extended code: 2067 for UNIQUE, 787 for a foreign key, 5 for "database is
@@ -188,7 +200,7 @@ a unique violation in PostgreSQL, "23000" in MySQL; "" from SQLite) and the
 **Threads.** A connection is for one thread at a time. `new Pool(max, factory)`
 lends connections: `pool.with(fn(c) { ... })` takes one (opening it if none is
 free, waiting while `max` are out) and gives it back afterwards, rolling back a
-transaction left open. `acquire()` / `release(c)` do the same by hand.
+transaction left open, also one begun in SQL. `acquire()` / `release(c)` do the same by hand.
 
 **Deadlines and cancellation.** A `Context` (grav 1.17's `std/concurrency`)
 says when work should stop. `pool.with(ctx, fn(c) { ... })` waits for a

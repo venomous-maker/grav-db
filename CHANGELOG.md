@@ -6,6 +6,37 @@ compiler versions it builds with.
 
 ## Unreleased
 
+### Security and correctness
+
+Issues #1 to #7, reported by @Steiner-254.
+
+- **`insert`** returns the id of the row it inserted, or 0 when it inserted none (`INSERT
+  OR IGNORE`, `ON CONFLICT DO NOTHING`, an upsert that updated): in SQLite it returned an
+  earlier row's, which could be another user's. In SQLite it also reads a `RETURNING`
+  clause, as in PostgreSQL. (#1)
+- **PostgreSQL:** `commit()` throws when a statement in the transaction failed and was
+  caught: the server rolls such a transaction back, and this reported success. A
+  savepoint (`transaction` inside another) loses only its own changes. (#2)
+- **A `COMMIT` that fails** (SQLite's "database is locked") rolls the transaction back, so
+  a pool does not lend the connection on with it open. `Pool.release` asks the database
+  itself, and so also ends a transaction begun with `exec("BEGIN")`. (#3)
+- **Breaking: reconnecting** in place no longer drops what SQL had set on the session
+  (`SET ROLE`, a read-only mode, a temporary table) without a word: the next use throws,
+  unless `onConnect` is set, which sets the new session up. A pool replaces the
+  connection with one from its factory. (#4)
+- **PostgreSQL `executeMany`** checks each row's number of arguments; rows of unequal
+  width could move values into the next row's columns. (#5)
+- **After the database has ended a transaction on its own** (a deadlock), the statements
+  that follow in it throw that error instead of running on their own, each saved at
+  once. (#6)
+- **MySQL and MariaDB:** error 1020 (a row changed since the snapshot), which ends the
+  transaction in MariaDB 11.6.2 and later, is seen as doing so; for lock wait timeouts
+  and the like the server is asked. (#7)
+
+### Connections
+
+- `onConnect` (MySQL, PostgreSQL), `transactionOpen()`, `abandon()` and `usable()`.
+
 ## 0.3.0 (2026-12-11)
 
 ### Requirements

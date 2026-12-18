@@ -483,6 +483,18 @@ namespace db {
         }
     }
 
+    // A PostgreSQL connection's transaction: libpq knows its state from each answer.
+    class PostgresTx extends TxState {
+        private c: byte*                         // grav_pg_conn* (alive as long as its connection and statements)
+        constructor(c: byte*) { super(); self.c = c; %{ __atomic_add_fetch(&((grav_pg_conn*)c)->refs, 1, __ATOMIC_RELAXED); %}; }
+        destructor() { let c = self.c; %{ grav_pg_conn_unref((grav_pg_conn*)c); %}; }
+        // 0 none, 1 busy, 2 open, 3 failed, 4 no connection.
+        private fn status() -> int { let c = self.c; return %{ ((grav_pg_conn*)c)->pg ? grav_pg.transactionStatus(((grav_pg_conn*)c)->pg) : 4 %} as int; }
+        fn open() -> bool { let s = self.status(); return s != 0 && s != 4; }
+        fn aborted() -> bool { return self.status() == 3; }
+        fn ended(_e: DbError) -> bool { let s = self.status(); return s == 0 || s == 4; }
+    }
+
     // A connection to a PostgreSQL server (see Connection for what it can do).
     class PostgresConnection extends Connection {
         private c: byte*                         // grav_pg_conn*
@@ -498,11 +510,16 @@ namespace db {
         // answers (a restart, a proxy's or firewall's idle limit, or the server's
         // idle_session_timeout can drop it), and reconnects when it does not; 0 never checks.
         public checkIdleMs: long = 30000
+        // Sets up the session (SET ROLE, search_path, ...) when it has reconnected. Without it,
+        // a connection whose session SQL has changed does not reconnect: its next use throws
+        // a DbError. (A Pool needs none: it opens new ones with its factory.)
+        public onConnect: fn(Connection) = null
         // How many times it has reconnected.
         public reconnects: int = 0
 
         constructor(c: byte*, url: string) {
             super();
+            self.tx = new PostgresTx(c);
             self.c = c;
             self.url = url;
             self.cache = new HashMap<string, PostgresStatement>();
@@ -519,7 +536,8 @@ namespace db {
 
         // A new statement for `sql` (yours to run and close).
         fn prepare(sql: string) -> Statement { return self.make(sql); }
-        fn exec(sql: string) {
+        fn exec(sql: string) { self.tx.check(); self.control(sql); self.tx.note(sql); }
+        protected fn control(sql: string) {
             self.revive();
             let pg = self.handle();
             let c = self.c;
@@ -530,6 +548,7 @@ namespace db {
                 let e = new DbError(%{ grav_pg_message(r, pg) %} as string, 0, sql);
                 e.state = %{ grav_pg_state(r) %} as string;
                 if (r != null) { %{ grav_pg.clear(r); %}; }
+                self.tx.failed(e);
                 throw e;
             }
             %{ grav_pg.clear(r); %};
@@ -540,12 +559,11 @@ namespace db {
             let v = self.queryValue("SELECT lastval()");
             return v as long;
         }
-        // Runs an INSERT with `args`; the new row's id: the first column of its
-        // first row with a RETURNING clause (one round trip), else lastval().
-        fn insert(sql: string, args: Array<any> = new Array<any>()) -> long {
-            let st = self.borrow(sql) as PostgresStatement;
+        // (with a RETURNING clause in one round trip, else lastval())
+        protected fn insertWith(s: Statement, args: Array<any>) -> long {
+            let st = s as PostgresStatement;
             if (st.returnsRows(args)) { let r = st.lastRow(); return r == null ? 0 : r.getInt(r.columns()[0]); }
-            return self.lastInsertId();
+            return st.lastCount() == 0 ? 0 : self.lastInsertId();   // (lastval() would be an earlier row's)
         }
         // Rows the last INSERT, UPDATE or DELETE changed.
         fn changes() -> long { self.handle(); let c = self.c; return %{ ((grav_pg_conn*)c)->changes %} as long; }
@@ -561,6 +579,15 @@ namespace db {
                          if (r) grav_pg.clear(r); ok && grav_pg.status(pg) == 0; }) %} as bool;
         }
         fn isOpen() -> bool { return self.openFlag; }
+        // For a pool: closed when it has been idle for checkIdleMs and the server is gone.
+        fn usable() -> bool {
+            if (!self.openFlag) { return false; }
+            let now = Time.monotonicMs();
+            if (self.checkIdleMs <= 0 || now - self.lastUsedMs < self.checkIdleMs) { return true; }
+            if (!self.ping()) { self.close(); return false; }
+            self.lastUsedMs = now;
+            return true;
+        }
         fn driver() -> string { return "postgres"; }
         fn close() {
             if (!self.openFlag) { return; }
@@ -603,7 +630,12 @@ namespace db {
             return (self.borrow(sql) as PostgresStatement).many(rows);
         }
         private fn multiRow(sql: string, tuple: string, rows: Array<Array<any>>) -> long {
-            let width = rows[0].size();
+            let width = Str.count(tuple, "?");
+            for (k, row in rows) {                                // (in one long list, a row too long would fill up one too short)
+                if (row.size() != width) {
+                    throw new DbError("the SQL has ${width} placeholder(s) but ${row.size()} argument(s) were given (row ${k + 1})", 0, sql);
+                }
+            }
             let per = width == 0 ? 1000 : Math.min(1000, 65535 / width);
             let head = Str.trimEnd(Str.slice(sql, 0, Str.lastIndexOf(sql, tuple)));
             let total = 0 as long;
@@ -627,22 +659,35 @@ namespace db {
                 %{ grav_pg_stmt_free((grav_pg_stmt*)h); %};
                 throw new DbError("the SQL mixes ? and $n placeholders: use one kind", 0, sql);
             }
-            return new PostgresStatement(sql, h);
+            let st = new PostgresStatement(sql, h);
+            st.__tx = self.tx;
+            self.tx.note(sql);
+            return st;
         }
         // Before a use: when it has been idle a while (and holds no transaction, which a
-        // new session could not carry on), checks the server still answers, and when it
-        // does not, connects again in place; its statements prepare themselves again.
+        // new connection could not carry on), checks the server still answers, and when
+        // it does not, connects again in place; its statements prepare themselves again. A session that SQL has
+        // changed (SET ROLE, a read-only mode, BEGIN) is not replaced without a word: the
+        // new one would have none of that. Then onConnect sets it up again, or this throws.
         private fn revive() {
             let now = Time.monotonicMs();
             let idle = now - self.lastUsedMs;
             self.lastUsedMs = now;
             if (self.checkIdleMs <= 0 || idle < self.checkIdleMs || !self.openFlag || self.source == "" || self.inTransaction()) { return; }
             if (self.ping()) { return; }
+            if (self.tx.begun || (self.tx.touched && self.onConnect == null)) {
+                self.close();
+                let e = new DbError("the server closed the connection while it was idle, and with it " +
+                    (self.tx.begun ? "the open transaction" : "what SET and the like had changed") + ": open a new one (a Pool does), or set onConnect", 0, "");
+                e.state = "08006";
+                throw e;
+            }
             let fresh = Postgres.handshake(self.source);
             let c = self.c;
             %{ grav_pg_conn_swap((grav_pg_conn*)c, fresh); %};
             self.reconnects += 1;
             self.lastUsedMs = Time.monotonicMs();
+            if (self.onConnect != null) { try { self.onConnect(self); } catch (e: Exception) { self.close(); throw e; } }
         }
         private fn handle() -> byte* {
             if (!self.openFlag) { throw new StateError("the PostgreSQL connection to " + self.url + " is closed"); }
@@ -658,6 +703,7 @@ namespace db {
         private cols: Columns
         private closed: bool
         private last: Row                         // (for insert)
+        private count: long = 0
         private keep: Array<any>                  // this run's argument texts made here (DateTimes)
 
         constructor(sql: string, h: byte*) {
@@ -721,6 +767,7 @@ namespace db {
         fn returnsRows(args: Array<any>) -> bool {
             let r = self.send(args);
             let has = %{ grav_pg.nfields(r) %} as int > 0;
+            self.count = %{ atoll(grav_pg.cmdTuples(r)) %} as long;
             self.last = null;
             if (has && %{ grav_pg.ntuples(r) %} as int > 0) {
                 let cols = self.columns(r);
@@ -732,6 +779,8 @@ namespace db {
             return has;
         }
         fn lastRow() -> Row { return self.last; }
+        // How many rows returnsRows changed.
+        fn lastCount() -> long { return self.count; }
 
         // Runs it with each of `rows`, pipelined in batches of 256 (one sync each).
         fn many(rows: Array<Array<any>>) -> long {
@@ -742,7 +791,7 @@ namespace db {
             let first = rows[0];
             for (j in 0..first.size()) {
                 if (first[j] != null) { continue; }
-                for (row in rows) { if (row[j] is Bytes) { %{ ((grav_pg_stmt*)h)->want[j] = 17; %}; break; } }
+                for (row in rows) { if (j < row.size() && row[j] is Bytes) { %{ ((grav_pg_stmt*)h)->want[j] = 17; %}; break; } }
             }
             if (%{ grav_pg_ready_stmt((grav_pg_stmt*)h) %} as int != 0) { throw self.failure(pg); }
             if (%{ grav_pg_pipe.enter(pg) %} as int == 0) { throw self.failure(pg); }
@@ -824,6 +873,7 @@ namespace db {
         }
         private fn connection() -> byte* {
             if (self.closed) { throw new StateError("the statement is closed: " + self.sql); }
+            if (self.__tx.lostTo != null) { self.__tx.check(); }
             let h = self.h;
             let pg = %{ ((grav_pg_stmt*)h)->c->pg %} as byte*;
             if (pg == null) { throw new StateError("the statement's PostgreSQL connection is closed: " + self.sql); }
@@ -836,6 +886,7 @@ namespace db {
             let e = new DbError(%{ grav_pg_message(r, pg) %} as string, 0, self.sql);
             e.state = %{ grav_pg_state(r) %} as string;
             %{ if (r) grav_pg.clear(r); ((grav_pg_stmt*)h)->err = 0; %};
+            self.__tx.failed(e);
             return e;
         }
         private fn columns(r: byte*) -> Columns {

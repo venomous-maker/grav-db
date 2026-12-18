@@ -252,6 +252,7 @@ test "a connection the server dropped while idle reconnects on its next use" {
     let db = server()
     if (db == null) { return }
     db.checkIdleMs = 500
+    db.onConnect = fn(_c: Connection) {}                            // (the SETs below are for this session only)
     // Prepared on the server in this session: a cached statement and one held here.
     assertEq(db.queryValue("SELECT 40 + 2") as long, 42 as long)
     let st = db.prepare("SELECT ? + 1 AS n")
@@ -274,4 +275,117 @@ test "a connection the server dropped while idle reconnects on its next use" {
     assertEq(failed, true)
     assertEq(db.reconnects, 1)
     db.close()
+}
+
+test "a transaction with a failed statement does not report success (issue #2)" {
+    let db = server()
+    if (db == null) { return }
+    db.exec("DROP TABLE IF EXISTS gdb_tx; CREATE TABLE gdb_tx (id INT PRIMARY KEY, n INT); INSERT INTO gdb_tx VALUES (1, 0)")
+    let why = ""
+    let state = ""
+    try {
+        db.transaction(fn() {
+            db.execute("UPDATE gdb_tx SET n = 1 WHERE id = 1")
+            try { db.execute("INSERT INTO gdb_tx VALUES (1, 1)") } catch (e: DbError) {  // tolerated
+            }
+            try { db.execute("INSERT INTO gdb_tx VALUES (2, 1)") } catch (e: DbError) {  // (refused by the server: 25P02)
+            }
+        })
+    } catch (e: DbError) { why = e.message(); state = e.state }
+    assert(Str.startsWith(why, "a statement in the transaction failed, so nothing in it was saved: duplicate key"), why)
+    assertEq(state, "23505")
+    assert(!db.transactionOpen())
+    assertEq(db.queryValue("SELECT n FROM gdb_tx WHERE id = 1") as long, 0 as long)
+    // in a savepoint only its own changes are lost
+    db.transaction(fn() {
+        db.execute("UPDATE gdb_tx SET n = 2 WHERE id = 1")
+        let inner = ""
+        try {
+            db.transaction(fn() {
+                db.execute("INSERT INTO gdb_tx VALUES (3, 1)")
+                try { db.execute("INSERT INTO gdb_tx VALUES (1, 1)") } catch (e: DbError) {  // tolerated
+                }
+            })
+        } catch (e: DbError) { inner = e.state }
+        assertEq(inner, "23505")
+        db.execute("INSERT INTO gdb_tx VALUES (4, 1)")
+    })
+    assertEq(db.query("SELECT id, n FROM gdb_tx ORDER BY id").toString(), "[{id: 1, n: 2}, {id: 4, n: 1}]")
+    // a constraint checked at the COMMIT
+    db.exec("DROP TABLE IF EXISTS gdb_late; CREATE TABLE gdb_late (id INT UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+    let late = ""
+    try { db.transaction(fn() { db.execute("INSERT INTO gdb_late VALUES (1), (1)") }) } catch (e: DbError) { late = e.state }
+    assertEq(late, "23505")
+    assert(!db.inTransaction() && !db.transactionOpen())
+    db.exec("DROP TABLE gdb_tx; DROP TABLE gdb_late")
+    db.close()
+}
+
+test "insert gives 0 when it inserted no row (issue #1)" {
+    let db = server()
+    if (db == null) { return }
+    db.exec("DROP TABLE IF EXISTS gdb_ins; CREATE TABLE gdb_ins (id SERIAL PRIMARY KEY, email TEXT UNIQUE)")
+    assertEq(db.insert("INSERT INTO gdb_ins (email) VALUES (?)", ["a"]), 1 as long)
+    assertEq(db.insert("INSERT INTO gdb_ins (email) VALUES (?) ON CONFLICT DO NOTHING", ["a"]), 0 as long)
+    assertEq(db.insert("INSERT INTO gdb_ins (email) VALUES (?) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id", ["a"]), 1 as long)
+    db.exec("DROP TABLE gdb_ins")
+    db.close()
+}
+
+test "executeMany checks every row's width (issue #5)" {
+    let db = server()
+    if (db == null) { return }
+    db.exec("DROP TABLE IF EXISTS gdb_many; CREATE TABLE gdb_many (tenant BIGINT, name TEXT, email TEXT)")
+    let rows = new Array<Array<any>>()
+    rows.push([7, "mallory", "m@evil.example", "42"])
+    rows.push([7, "planted"])
+    let why = ""
+    try { db.executeMany("INSERT INTO gdb_many VALUES (?, ?, ?)", rows) } catch (e: DbError) { why = e.message() }
+    assertEq(why, "the SQL has 3 placeholder(s) but 4 argument(s) were given (row 1)")
+    try { db.executeMany("UPDATE gdb_many SET name = ?, email = ? WHERE tenant = ?", [[null, "b", 1], ["a"]]) } catch (e: DbError) { why = e.message() }
+    assertEq(why, "the SQL has 3 placeholder(s) but 1 argument(s) were given")
+    assertEq(db.queryValue("SELECT COUNT(*) FROM gdb_many") as long, 0 as long)
+    db.exec("DROP TABLE gdb_many")
+    db.close()
+}
+
+test "a configured session is not replaced without a word (issue #4)" {
+    let admin = server()
+    if (admin == null) { return }
+    let drop = fn(c: PostgresConnection) {
+        admin.queryValue("SELECT pg_terminate_backend(?)", [c.queryValue("SELECT pg_backend_pid()")])
+        Time.sleepMs(60)
+    }
+    let open = fn() -> PostgresConnection { let c = server(); c.checkIdleMs = 30; return c }
+    let readOnly = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
+    let asked = "SELECT current_setting('default_transaction_read_only')"
+    for (setup in [readOnly, "SELECT set_config('default_transaction_read_only', 'on', false)"]) {
+        let c = open()
+        c.exec(setup)
+        drop(c)
+        let why = ""
+        try { c.queryValue(asked) } catch (e: DbError) { why = e.message() }
+        assert(Str.contains(why, "what SET and the like had changed"), why)
+        assert(!c.isOpen())
+    }
+    let hook = open()
+    hook.onConnect = fn(x: Connection) { x.exec(readOnly) }
+    hook.exec(readOnly)
+    drop(hook)
+    assertEq(hook.queryValue(asked) as string, "on")
+    assertEq(hook.reconnects, 1)
+    hook.exec("BEGIN")                                              // a transaction of its own is never carried on
+    drop(hook)
+    let why = ""
+    try { hook.exec("COMMIT") } catch (e: DbError) { why = e.message() }
+    assert(Str.contains(why, "the open transaction"), why)
+    // a pool opens another with its factory
+    let last: PostgresConnection = null
+    let pool = new Pool(1, fn() -> Connection { let c = open(); c.exec(readOnly); last = c; return c })
+    pool.with(fn(c: Connection) { assertEq(c.queryValue(asked) as string, "on") })
+    drop(last)
+    pool.with(fn(c: Connection) { assertEq(c.queryValue(asked) as string, "on") })
+    assertEq(pool.opened(), 2)
+    pool.close()
+    admin.close()
 }
