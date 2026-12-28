@@ -1,0 +1,337 @@
+// mongo_crypt.grav — explicit client-side field-level encryption: fields that the server stores and
+// compares without being able to read them, through the system's libmongocrypt (1.8 or later).
+//
+//   let crypt = new ClientEncryption(client, "encryption.__keyVault", masterKey)     // 96 bytes, kept elsewhere
+//   let key = crypt.createDataKey(["people"])
+//   people.insertOne(bson("name", "Ada", "ssn", crypt.encrypt("123-45-6789", ClientEncryption.DETERMINISTIC, keyId: key)))
+//   let p = people.findOne(bson("ssn", crypt.encrypt("123-45-6789", ClientEncryption.DETERMINISTIC, keyId: key)))
+//   print(crypt.decrypt(p.get("ssn") as BsonBinary) as string)
+//
+// Each value is encrypted with a data key, which is itself kept in the key vault, a collection, encrypted
+// with the master key; whoever has the database alone can read neither. The library is loaded the first time it is needed; without
+// it ClientEncryption.available() is false and making one is a StateError.
+import "std"
+import "bson.grav"
+import "database.grav"
+import "mongo.grav"
+
+namespace db {
+
+    %{
+    #include <dlfcn.h>
+    #include <pthread.h>
+    #include <stdbool.h>
+    #include <stdint.h>
+    #include <string.h>
+    /* What is used of mongocrypt.h, which need not be installed. */
+    typedef struct _mongocrypt_t grav_mcr_t;
+    typedef struct _mongocrypt_ctx_t grav_mcr_ctx;
+    typedef struct _mongocrypt_binary_t grav_mcr_bin;
+    typedef struct _mongocrypt_status_t grav_mcr_status;
+    enum { GRAV_MCR_ERROR = 0, GRAV_MCR_KEYS = 3, GRAV_MCR_KMS = 4, GRAV_MCR_READY = 5, GRAV_MCR_DONE = 6 };
+    static struct {
+        const char* (*version)(uint32_t*);
+        grav_mcr_bin* (*binary_new)(void);
+        grav_mcr_bin* (*binary_new_from_data)(uint8_t*, uint32_t);
+        uint8_t* (*binary_data)(const grav_mcr_bin*);
+        uint32_t (*binary_len)(const grav_mcr_bin*);
+        void (*binary_destroy)(grav_mcr_bin*);
+        grav_mcr_status* (*status_new)(void);
+        uint32_t (*status_code)(grav_mcr_status*);
+        const char* (*status_message)(grav_mcr_status*, uint32_t*);
+        void (*status_destroy)(grav_mcr_status*);
+        grav_mcr_t* (*create)(void);
+        bool (*setopt_kms_providers)(grav_mcr_t*, grav_mcr_bin*);
+        bool (*init)(grav_mcr_t*);
+        bool (*status)(grav_mcr_t*, grav_mcr_status*);
+        void (*destroy)(grav_mcr_t*);
+        grav_mcr_ctx* (*ctx_new)(grav_mcr_t*);
+        bool (*ctx_status)(grav_mcr_ctx*, grav_mcr_status*);
+        void (*ctx_destroy)(grav_mcr_ctx*);
+        bool (*ctx_setopt_key_id)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_setopt_key_alt_name)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_setopt_key_material)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_setopt_algorithm)(grav_mcr_ctx*, const char*, int);
+        bool (*ctx_setopt_key_encryption_key)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_datakey_init)(grav_mcr_ctx*);
+        bool (*ctx_explicit_encrypt_init)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_explicit_decrypt_init)(grav_mcr_ctx*, grav_mcr_bin*);
+        int (*ctx_state)(grav_mcr_ctx*);
+        bool (*ctx_mongo_op)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_mongo_feed)(grav_mcr_ctx*, grav_mcr_bin*);
+        bool (*ctx_mongo_done)(grav_mcr_ctx*);
+        void* (*ctx_next_kms_ctx)(grav_mcr_ctx*);
+        bool (*ctx_kms_done)(grav_mcr_ctx*);
+        bool (*ctx_finalize)(grav_mcr_ctx*, grav_mcr_bin*);
+    } grav_mcr;
+    static bool (*grav_mcr_rewrap)(grav_mcr_ctx*, grav_mcr_bin*);        /* (not in every version) */
+    static int grav_mcr_ok = 0;
+    static pthread_once_t grav_mcr_once = PTHREAD_ONCE_INIT;
+    static void grav_mcr_load(void) {
+        static const char* const names[] = { "libmongocrypt.so.0", "libmongocrypt.so", "libmongocrypt.0.dylib", "libmongocrypt.dylib", 0 };
+        void* h = 0;
+        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h) return;
+    #define GRAV_MCR_FN(name) *(void**)(&grav_mcr.name) = dlsym(h, "mongocrypt_" #name)
+        GRAV_MCR_FN(version); GRAV_MCR_FN(binary_new); GRAV_MCR_FN(binary_new_from_data); GRAV_MCR_FN(binary_data); GRAV_MCR_FN(binary_len);
+        GRAV_MCR_FN(binary_destroy); GRAV_MCR_FN(status_new); GRAV_MCR_FN(status_code); GRAV_MCR_FN(status_message); GRAV_MCR_FN(status_destroy);
+        *(void**)(&grav_mcr.create) = dlsym(h, "mongocrypt_new");
+        GRAV_MCR_FN(setopt_kms_providers); GRAV_MCR_FN(init); GRAV_MCR_FN(status); GRAV_MCR_FN(destroy);
+        GRAV_MCR_FN(ctx_new); GRAV_MCR_FN(ctx_status); GRAV_MCR_FN(ctx_destroy); GRAV_MCR_FN(ctx_setopt_key_id); GRAV_MCR_FN(ctx_setopt_key_alt_name);
+        GRAV_MCR_FN(ctx_setopt_key_material); GRAV_MCR_FN(ctx_setopt_algorithm); GRAV_MCR_FN(ctx_setopt_key_encryption_key); GRAV_MCR_FN(ctx_datakey_init);
+        GRAV_MCR_FN(ctx_explicit_encrypt_init); GRAV_MCR_FN(ctx_explicit_decrypt_init); GRAV_MCR_FN(ctx_state); GRAV_MCR_FN(ctx_mongo_op);
+        GRAV_MCR_FN(ctx_mongo_feed); GRAV_MCR_FN(ctx_mongo_done); GRAV_MCR_FN(ctx_next_kms_ctx); GRAV_MCR_FN(ctx_kms_done); GRAV_MCR_FN(ctx_finalize);
+    #undef GRAV_MCR_FN
+        *(void**)(&grav_mcr_rewrap) = dlsym(h, "mongocrypt_ctx_rewrap_many_datakey_init");
+        void** all = (void**)&grav_mcr;
+        int ok = 1;
+        for (size_t i = 0; i < sizeof grav_mcr / sizeof(void*); i++) if (!all[i]) ok = 0;
+        grav_mcr_ok = ok;
+    }
+    static int grav_mcr_ready(void) { pthread_once(&grav_mcr_once, grav_mcr_load); return grav_mcr_ok; }
+
+    /* What went wrong in `x`, else in `c`; its code to *code. */
+    static const char* grav_mcr_why(grav_mcr_t* c, grav_mcr_ctx* x, int* code) {
+        grav_mcr_status* s = grav_mcr.status_new();
+        if (x) grav_mcr.ctx_status(x, s); else grav_mcr.status(c, s);
+        const char* m = grav_mcr.status_message(s, 0);
+        const char* out = grav_strdup(m && m[0] ? m : "it does not say why");
+        *code = (int)grav_mcr.status_code(s);
+        grav_mcr.status_destroy(s);
+        return out;
+    }
+    static grav_mcr_t* grav_mcr_open(uint8_t* providers, int n) {
+        grav_mcr_t* c = grav_mcr.create();
+        grav_mcr_bin* b = grav_mcr.binary_new_from_data(providers, (uint32_t)n);
+        if (grav_mcr.setopt_kms_providers(c, b)) grav_mcr.init(c);           /* (a failure is told by the first use) */
+        grav_mcr.binary_destroy(b);
+        return c;
+    }
+    /* Calls f(x, the n bytes at p), which copies them. */
+    static bool grav_mcr_give(bool (*f)(grav_mcr_ctx*, grav_mcr_bin*), grav_mcr_ctx* x, uint8_t* p, int n) {
+        grav_mcr_bin* b = grav_mcr.binary_new_from_data(p, (uint32_t)n);
+        bool ok = f(x, b);
+        grav_mcr.binary_destroy(b);
+        return ok;
+    }
+    /* Has f(x, out) point to what it makes, which lasts as long as x. */
+    static bool grav_mcr_take(bool (*f)(grav_mcr_ctx*, grav_mcr_bin*), grav_mcr_ctx* x, uint8_t** p, int* n) {
+        grav_mcr_bin* b = grav_mcr.binary_new();
+        bool ok = f(x, b);
+        if (ok) { *p = grav_mcr.binary_data(b); *n = (int)grav_mcr.binary_len(b); }
+        grav_mcr.binary_destroy(b);
+        return ok;
+    }
+    %}
+
+    // What libmongocrypt refuses: a key that is not there or does not open with the master key, a value that was
+    // changed, or one of a type that cannot be encrypted so. (The server's errors are MongoErrors as ever.)
+    class MongoCryptError extends DbError {
+        constructor(m: string, code: int) { super(m, code, ""); }
+        public fn kind() -> string { return "MongoCryptError"; }
+    }
+
+    // One piece of work for the library, and the key vault it asks for keys.
+    class MongoCryptTask {
+        private x: byte*                          // mongocrypt_ctx_t*
+        constructor(c: byte*) {
+            self.x = %{ (grav_u8*)grav_mcr.ctx_new((grav_mcr_t*)c) %} as byte*;
+            if (self.x == null) {
+                let code = 0;
+                let why = %{ grav_mcr_why((grav_mcr_t*)c, 0, &code) %} as string;
+                throw new MongoCryptError(why, code);
+            }
+        }
+        destructor() { let x = self.x; %{ if (x) grav_mcr.ctx_destroy((grav_mcr_ctx*)x); %}; }
+        private fn check(ok: bool) {
+            if (ok) { return; }
+            let x = self.x;
+            let code = 0;
+            let why = %{ grav_mcr_why(0, (grav_mcr_ctx*)x, &code) %} as string;
+            throw new MongoCryptError(why, code);
+        }
+        // Which key: by its id (a UUID), or by a name it has.
+        fn key(id: BsonBinary) {
+            if (id.subtype != 4 || id.data.size() != 16) { throw new ValueError("a data key's id is a UUID (binary subtype 4), as createDataKey gives it"); }
+            let x = self.x;
+            let p = id.data.rawData();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_setopt_key_id, (grav_mcr_ctx*)x, p, 16) %} as bool);
+        }
+        fn name(name: string) {
+            let d = bson("keyAltName", name);
+            let x = self.x;
+            let p = d.__data();
+            let n = d.__size();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_setopt_key_alt_name, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        fn material(b: Bytes) {
+            let d = bson("keyMaterial", b);
+            let x = self.x;
+            let p = d.__data();
+            let n = d.__size();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_setopt_key_material, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        fn algorithm(name: string) { let x = self.x; self.check(%{ grav_mcr.ctx_setopt_algorithm((grav_mcr_ctx*)x, name, -1) %} as bool); }
+        fn provider(name: string) {
+            let d = bson("provider", name);
+            let x = self.x;
+            let p = d.__data();
+            let n = d.__size();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_setopt_key_encryption_key, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        fn makeKey() { let x = self.x; self.check(%{ grav_mcr.ctx_datakey_init((grav_mcr_ctx*)x) %} as bool); }
+        fn encrypt(d: BsonDocument) {
+            let x = self.x;
+            let p = d.__data();
+            let n = d.__size();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_explicit_encrypt_init, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        fn decrypt(d: BsonDocument) {
+            let x = self.x;
+            let p = d.__data();
+            let n = d.__size();
+            self.check(%{ grav_mcr_give(grav_mcr.ctx_explicit_decrypt_init, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        fn rewrap(filter: BsonDocument) {
+            let x = self.x;
+            let p = filter.__data();
+            let n = filter.__size();
+            self.check(%{ grav_mcr_give(grav_mcr_rewrap, (grav_mcr_ctx*)x, p, n) %} as bool);
+        }
+        // What `made` points to, copied.
+        private fn took(p: byte*, n: int) -> BsonDocument {
+            let b = new Bytes(n);
+            b.appendRaw(p, n);
+            return BsonDocument.__view(b, 0, n);
+        }
+        // Does it, with the keys it asks for; the document it makes, or null when there was nothing to do.
+        fn run(vault: MongoCollection) -> BsonDocument {
+            let x = self.x;
+            while (true) {
+                let state = %{ grav_mcr.ctx_state((grav_mcr_ctx*)x) %} as int;
+                let p: byte* = null;
+                let n = 0;
+                if (state == %{ GRAV_MCR_KEYS %} as int) {
+                    self.check(%{ grav_mcr_take(grav_mcr.ctx_mongo_op, (grav_mcr_ctx*)x, &p, &n) %} as bool);
+                    for (key in vault.find(self.took(p, n))) {
+                        let q = key.__data();
+                        let m = key.__size();
+                        self.check(%{ grav_mcr_give(grav_mcr.ctx_mongo_feed, (grav_mcr_ctx*)x, q, m) %} as bool);
+                    }
+                    self.check(%{ grav_mcr.ctx_mongo_done((grav_mcr_ctx*)x) %} as bool);
+                } else if (state == %{ GRAV_MCR_KMS %} as int) {
+                    if (%{ grav_mcr.ctx_next_kms_ctx((grav_mcr_ctx*)x) != 0 %} as bool) { throw new MongoCryptError("the data key is encrypted by a key service (AWS, Azure, GCP or KMIP): only local master keys are supported", 1); }
+                    self.check(%{ grav_mcr.ctx_kms_done((grav_mcr_ctx*)x) %} as bool);
+                } else if (state == %{ GRAV_MCR_READY %} as int) {
+                    self.check(%{ grav_mcr_take(grav_mcr.ctx_finalize, (grav_mcr_ctx*)x, &p, &n) %} as bool);
+                    return self.took(p, n);
+                } else if (state == %{ GRAV_MCR_DONE %} as int) { return null; }
+                else {
+                    self.check(state != %{ GRAV_MCR_ERROR %} as int);
+                    throw new MongoCryptError("libmongocrypt asks for something unknown (state ${state})", 1);
+                }
+            }
+            return null;
+        }
+    }
+
+    // Encrypts and decrypts values, with data keys from the key vault. Threads may share one.
+    class ClientEncryption {
+        // The same value always gives the same bytes, so an encrypted field can be found by its value, and whoever sees the
+        // database can tell which are equal. Not for floats, decimals, bools, documents and arrays.
+        static DETERMINISTIC: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+        // Different bytes each time: says nothing, and cannot be searched.
+        static RANDOM: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
+        // The key vault.
+        public keyVault: MongoCollection
+        private c: byte* = null                   // mongocrypt_t*
+        private indexed: AtomicInt = new AtomicInt(0)
+
+        // `keyVault` is the collection for the data keys, "database.collection". `masterKey` is 96 random
+        // bytes (see generateMasterKey) that must be kept out of the database: with them everything can be read, and
+        // without them nothing. `others` are more master keys by name, for keys made with "local:name"
+        // (see rewrapManyDataKey).
+        constructor(client: MongoClient, keyVault: string, masterKey: Bytes, others: HashMap<string, Bytes> = null) {
+            if (!ClientEncryption.available()) { throw new StateError("client-side encryption needs the system's libmongocrypt.so.0 (Debian's libmongocrypt0), which is not here"); }
+            let dot = Str.indexOf(keyVault, ".");
+            if (dot < 1 || dot == keyVault.length - 1) { throw new ValueError("the key vault is \"database.collection\", not '" + keyVault + "'"); }
+            let all = bson("local", bson("key", ClientEncryption.good(masterKey)));
+            if (others != null) { for ((name, key) in others) { all.set("local:" + name, bson("key", ClientEncryption.good(key))); } }
+            // (a key must not be used that a new primary knows nothing of)
+            self.keyVault = client.database(keyVault[..dot]).collection(keyVault[dot + 1..])
+                .withReadConcern("majority").withWriteConcern(WriteConcern.majority()).withReadPreference(new ReadPreference("primary"));
+            let p = all.__data();
+            let n = all.__size();
+            self.c = %{ (grav_u8*)grav_mcr_open(p, n) %} as byte*;
+            new MongoCryptTask(self.c);                                     // (throws what is wrong with the names)
+        }
+        destructor() { let c = self.c; %{ if (c) grav_mcr.destroy((grav_mcr_t*)c); %}; }
+        private static fn good(key: Bytes) -> Bytes {
+            if (key == null || key.size() != 96) { throw new ValueError("a local master key is 96 bytes, not ${key == null ? 0 : key.size()}"); }
+            return key;
+        }
+        // Whether libmongocrypt is here, and its version ("" without it).
+        static fn available() -> bool { return %{ grav_mcr_ready() %} as bool; }
+        static fn version() -> string { return ClientEncryption.available() ? %{ grav_strdup(grav_mcr.version(0)) %} as string : ""; }
+        // 96 bytes for a new master key.
+        static fn generateMasterKey() -> Bytes { return Crypto.randomBytes(96); }
+
+        // Makes a data key and puts it in the key vault; its id. `names` are others it can be asked for by, each for one key only:
+        // the key vault gets a unique index on them the first time. `material` is 96 bytes to use instead of random ones; `provider`
+        // the master key to encrypt it with ("local", or "local:name" of the others).
+        fn createDataKey(names: Array<string> = null, material: Bytes = null, provider: string = "local") -> BsonBinary {
+            let t = new MongoCryptTask(self.c);
+            t.provider(provider);
+            if (names != null) { for (n in names) { t.name(n); } }
+            if (material != null) { t.material(material); }
+            t.makeKey();
+            let d = t.run(self.keyVault);
+            self.ensureIndex();
+            return self.keyVault.insertOne(d) as BsonBinary;
+        }
+        // Makes the key vault's unique index on keyAltNames, unless it is there.
+        fn ensureIndex() {
+            if (self.indexed.get() != 0) { return; }
+            self.keyVault.createIndex(bson("keyAltNames", 1), unique: true, options: bson("partialFilterExpression", bson("keyAltNames", bson("$exists", true))));
+            self.indexed.set(1);
+        }
+
+        // `value` encrypted, with the key whose id is `keyId` or that has the name `keyAltName`: binary data of
+        // subtype 6, to put in a document or a filter. A number of another BSON type is another value: 5 (an int32) is
+        // not found as new BsonLong(5).
+        fn encrypt(value: any, algorithm: string, keyId: BsonBinary = null, keyAltName: string = "") -> BsonBinary {
+            if (algorithm != ClientEncryption.DETERMINISTIC && algorithm != ClientEncryption.RANDOM) { throw new ValueError("the algorithm is ClientEncryption.DETERMINISTIC or ClientEncryption.RANDOM, not '" + algorithm + "'"); }
+            if ((keyId == null) == (keyAltName == "")) { throw new ValueError("encrypt takes a keyId or a keyAltName"); }
+            let t = new MongoCryptTask(self.c);
+            if (keyId != null) { t.key(keyId); } else { t.name(keyAltName); }
+            t.algorithm(algorithm);
+            t.encrypt(bson("v", value));
+            return t.run(self.keyVault).get("v") as BsonBinary;
+        }
+        // The value in `value`, which encrypt() made, here or in another driver.
+        fn decrypt(value: BsonBinary) -> any {
+            if (value == null || value.subtype != 6) { throw new ValueError("not an encrypted value: those are binary data of subtype 6"); }
+            let t = new MongoCryptTask(self.c);
+            t.decrypt(bson("v", value));
+            return t.run(self.keyVault).get("v");
+        }
+        // Encrypts the data keys that match `filter` (null: all) anew, with the master key `provider`; what was changed. The values
+        // encrypted with them stay as they are. To change the master key: give the old one and the new one, rewrap with
+        // the new one's name, and from then on give that alone, by the same name.
+        fn rewrapManyDataKey(filter: BsonDocument = null, provider: string = "local") -> MongoBulkResult {
+            if (!(%{ grav_mcr_rewrap != 0 %} as bool)) { throw new StateError("libmongocrypt " + ClientEncryption.version() + " cannot rewrap data keys"); }
+            let t = new MongoCryptTask(self.c);
+            t.provider(provider);
+            t.rewrap(filter == null ? new BsonDocument() : filter);
+            let r = t.run(self.keyVault);
+            let writes = new Array<MongoWrite>();
+            if (r != null) {
+                for (k in r.getArray("v")) {
+                    let d = k as BsonDocument;
+                    writes.push(MongoWrite.updateOne(bson("_id", d.get("_id")), bson("$set", bson("masterKey", d.get("masterKey"), "keyMaterial", d.get("keyMaterial")), "$currentDate", bson("updateDate", true))));
+                }
+            }
+            return self.keyVault.bulkWrite(writes);
+        }
+    }
+}
