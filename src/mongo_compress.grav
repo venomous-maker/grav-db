@@ -1,0 +1,194 @@
+// mongo_compress.grav — smaller messages to and from MongoDB (OP_COMPRESSED).
+//
+//   MongoClient.open("mongodb://db.example.com/shop?compressors=zstd,snappy,zlib")
+//
+// The first of the compressors that the server has too is used, both ways. zstd and zlib are the
+// std library's (the system's libzstd and libz); snappy is here. Off unless asked for: it costs
+// time on both sides, and pays where the network is slow or billed.
+import "std"
+import "bson.grav"
+
+namespace db {
+
+    %{
+    /* Snappy's block format (google/snappy, format_description.txt). */
+    static uint32_t grav_snap_r32(const grav_u8* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+    static grav_u8* grav_snap_literal(grav_u8* o, const grav_u8* p, size_t n) {
+        if (!n) return o;
+        if (n <= 60) *o++ = (grav_u8)((n - 1) << 2);
+        else if (n <= 256) { *o++ = 60 << 2; *o++ = (grav_u8)(n - 1); }
+        else { *o++ = 61 << 2; *o++ = (grav_u8)(n - 1); *o++ = (grav_u8)((n - 1) >> 8); }      /* (n is 65536 at most) */
+        memcpy(o, p, n);
+        return o + n;
+    }
+    static grav_u8* grav_snap_copy(grav_u8* o, size_t back, size_t n) {
+        while (n) {
+            size_t k = n > 64 ? (n < 68 ? 60 : 64) : n;                    /* (leaves 4 or more, or none) */
+            if (k >= 4 && k <= 11 && back < 2048) { *o++ = (grav_u8)(1 | (k - 4) << 2 | (back >> 8) << 5); *o++ = (grav_u8)back; }
+            else { *o++ = (grav_u8)(2 | (k - 1) << 2); *o++ = (grav_u8)back; *o++ = (grav_u8)(back >> 8); }
+            n -= k;
+        }
+        return o;
+    }
+    /* `out` has room for 32 + n + n / 6 bytes; how many were used. */
+    static long long grav_snap_pack(const grav_u8* in, long long n, grav_u8* out) {
+        grav_u8* o = out;
+        uint32_t v = (uint32_t)n;
+        while (v > 127) { *o++ = (grav_u8)(v | 128); v >>= 7; }
+        *o++ = (grav_u8)v;
+        uint16_t seen[1 << 13];                                            /* where four bytes with this hash were last */
+        for (long long at = 0; at < n; at += 65536) {
+            const grav_u8* p = in + at;
+            size_t m = n - at > 65536 ? 65536 : (size_t)(n - at), done = 0, i = 1;
+            memset(seen, 0, sizeof seen);
+            while (i + 4 <= m) {
+                uint32_t x = grav_snap_r32(p + i), h = (x * 0x1e35a7bdu) >> 19;
+                size_t c = seen[h];
+                seen[h] = (uint16_t)i;
+                if (grav_snap_r32(p + c) != x || c >= i) { i += 1 + ((i - done) >> 5); continue; }
+                size_t k = 4;
+                while (i + k < m && p[c + k] == p[i + k]) k++;
+                o = grav_snap_literal(o, p + done, i - done);
+                o = grav_snap_copy(o, i - c, k);
+                i += k;
+                done = i;
+            }
+            o = grav_snap_literal(o, p + done, m - done);
+        }
+        return o - out;
+    }
+    /* Into `out`, which has room for exactly `want` bytes; 0 when it is not `want` bytes of good data. */
+    static int grav_snap_unpack(const grav_u8* p, long long n, grav_u8* out, long long want) {
+        const grav_u8* end = p + n;
+        unsigned long long len = 0;
+        for (int s = 0;; s += 7) {
+            if (p == end || s > 28) return 0;
+            len |= (unsigned long long)(*p & 127) << s;
+            if (!(*p++ & 128)) break;
+        }
+        if (len != (unsigned long long)want) return 0;
+        long long o = 0;
+        while (p < end) {
+            unsigned tag = *p++;
+            long long k = (tag >> 2) + 1, back = 0;
+            int more = 0;
+            if ((tag & 3) == 0) {
+                if (k > 60) {
+                    more = (int)k - 60;
+                    if (end - p < more) return 0;
+                    k = 0;
+                    for (int i = 0; i < more; i++) k |= (long long)p[i] << 8 * i;
+                    k++;
+                    p += more;
+                }
+                if (k > end - p || k > want - o) return 0;
+                memcpy(out + o, p, (size_t)k);
+                p += k;
+                o += k;
+                continue;
+            }
+            more = (tag & 3) == 1 ? 1 : (tag & 3) == 2 ? 2 : 4;
+            if (end - p < more) return 0;
+            for (int i = 0; i < more; i++) back |= (long long)p[i] << 8 * i;
+            p += more;
+            if (more == 1) { k = (tag >> 2 & 7) + 4; back |= (long long)(tag >> 5) << 8; }
+            if (back == 0 || back > o || k > want - o) return 0;
+            for (long long i = 0; i < k; i++) out[o + i] = out[o - back + i];                   /* (they may overlap) */
+            o += k;
+        }
+        return o == want;
+    }
+    %}
+
+    // Snappy (https://github.com/google/snappy), its block format: quick rather than small.
+    class Snappy {
+        static fn compress(data: Bytes) -> Bytes {
+            let n = data.size();
+            if (n > 1800000000) { throw new ValueError("snappy: more than 1.8 GB at once"); }
+            let out = new Bytes();
+            out.reserve(32 + n + n / 6);
+            let p = data.rawData();
+            let q = out.rawData();
+            %{ out->len = (int)grav_snap_pack(p, n, q); %};
+            return out;
+        }
+        // The bytes `data` was made of; ValueError when it is corrupt, or they are more than `maxBytes`.
+        static fn decompress(data: Bytes, maxBytes: int = 1 << 26) -> Bytes {
+            let want = 0 as long;
+            let p = data.rawData();
+            let n = data.size();
+            for (i in 0..5) {
+                if (i >= n) { throw new ValueError("not snappy data"); }
+                want |= ((data[i] & 127) as long) << (7 * i);
+                if (data[i] < 128) { break; }
+            }
+            // (a copy of 64 bytes takes 3: nothing honest grows more than that)
+            if (want > maxBytes || want > (n as long) * 22) { throw new ValueError("snappy data that claims to be ${want} bytes"); }
+            let out = new Bytes();
+            out.reserve(want as int + 1);
+            let q = out.rawData();
+            if (!(%{ grav_snap_unpack(p, n, q, want) %} as bool)) { throw new ValueError("snappy data that is corrupt"); }
+            %{ out->len = (int)want; %};
+            return out;
+        }
+    }
+
+    // The compressors of MongoDB's protocol, by name and number.
+    class MongoCompressor {
+        static fn id(name: string) -> int { return name == "snappy" ? 1 : name == "zlib" ? 2 : name == "zstd" ? 3 : 0; }
+        // Whether this program can use it (zlib and zstd come with the system, or not).
+        static fn has(name: string) -> bool {
+            return name == "snappy" || (name == "zlib" && Compress.available()) || (name == "zstd" && Zstd.available());
+        }
+        // The first of `mine` that is among the server's; its number, or 0 for none.
+        static fn choose(mine: Array<string>, theirs: any) -> int {
+            if (!(theirs is Array<any>)) { return 0; }
+            for (name in mine) { for (t in theirs as Array<any>) { if (t is string && t as string == name) { return MongoCompressor.id(name); } } }
+            return 0;
+        }
+        // Whether the command `name` may go compressed: those with secrets in them may not (how much they
+        // shrink could tell something of them), nor the ones before the server has agreed.
+        static fn may(name: string) -> bool {
+            switch (name) {
+                case "hello", "isMaster", "saslStart", "saslContinue", "getnonce", "authenticate", "createUser", "updateUser", "copydb", "copydbgetnonce", "copydbSaslStart": return false
+                default: return true
+            }
+        }
+        // The message `m` (header and all) as an OP_COMPRESSED one. `level` is zlib's (-1: its usual one).
+        static fn pack(id: int, level: int, m: Bytes) -> Bytes {
+            let n = m.size();
+            let body = m.slice(16, n);
+            let small = id == 1 ? Snappy.compress(body) : id == 2 ? Compress.deflate(body, level < 0 ? 6 : level) : Zstd.compress(body);
+            let out = new Bytes();
+            out.reserve(25 + small.size());
+            out.appendRaw(m.rawData(), 12);
+            out.appendUintLE(2012, 4).appendUintLE(2013, 4).appendUintLE(n - 16, 4).appendByte(id as byte);
+            out.appendRaw(small.rawData(), small.size());
+            return out;
+        }
+        // The message in the OP_COMPRESSED one `m`, as it was before; ValueError when it is not good.
+        static fn unpack(m: Bytes, limit: int) -> Bytes {
+            let p = m.rawData();
+            let kind = %{ (int32_t)grav_bson_r32(p + 16) %} as int;
+            let size = %{ (int32_t)grav_bson_r32(p + 20) %} as int;
+            if (kind != 2013) { throw new ValueError("a compressed message of kind ${kind}, not OP_MSG"); }
+            if (size < 10 || size > limit - 16) { throw new ValueError("a compressed message of ${size} bytes"); }
+            let body = m.slice(25, m.size());
+            let id = m[24];
+            let big: Bytes = null;
+            switch (id) {
+                case 0: big = body
+                case 1: big = Snappy.decompress(body, size)
+                case 2: big = Compress.decompress(body, size)
+                case 3: big = Zstd.decompress(body, size)
+                default: throw new ValueError("a message compressed in way ${id}")
+            }
+            if (big.size() != size) { throw new ValueError("a compressed message of ${big.size()} bytes that claims ${size}"); }
+            let out = new Bytes();
+            out.reserve(size + 16);
+            out.appendRaw(p, 16);
+            out.appendRaw(big.rawData(), size);
+            return out;
+        }
+    }
+}

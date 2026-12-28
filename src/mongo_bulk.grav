@@ -1,0 +1,100 @@
+// mongo_bulk.grav — many MongoDB writes of any kinds in one call: MongoCollection.bulkWrite.
+//
+//   let r = users.bulkWrite([MongoWrite.insertOne(bson("_id", 1)), MongoWrite.updateOne(bson("_id", 2), bson("$inc", bson("n", 1)), upsert: true),
+//                            MongoWrite.deleteMany(bson("old", true))])
+//   print("${r.inserted} in, ${r.deleted} out")
+import "std"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    // One write of a bulkWrite. The functions take what the collection's of the same name do.
+    class MongoWrite {
+        // "insert", "update" or "delete", and the document or statement as the command has it.
+        public kind: string
+        public item: BsonDocument
+        // Whether it may change more than one document.
+        public many: bool
+        private constructor(kind: string, item: BsonDocument, many: bool) { self.kind = kind; self.item = item; self.many = many; }
+        static fn insertOne(doc: BsonDocument) -> MongoWrite {
+            if (doc == null) { throw new ValueError("insertOne: the document is null"); }
+            return new MongoWrite("insert", doc, false);
+        }
+        static fn updateOne(filter: BsonDocument, update: any, upsert: bool = false, options: BsonDocument = null) -> MongoWrite {
+            return new MongoWrite("update", MongoCollection.__updating(filter, MongoCollection.__change(update), upsert, false, options), false);
+        }
+        static fn updateMany(filter: BsonDocument, update: any, upsert: bool = false, options: BsonDocument = null) -> MongoWrite {
+            return new MongoWrite("update", MongoCollection.__updating(filter, MongoCollection.__change(update), upsert, true, options), true);
+        }
+        static fn replaceOne(filter: BsonDocument, doc: BsonDocument, upsert: bool = false, options: BsonDocument = null) -> MongoWrite {
+            return new MongoWrite("update", MongoCollection.__updating(filter, MongoCollection.__whole(doc, "replaceOne"), upsert, false, options), false);
+        }
+        static fn deleteOne(filter: BsonDocument, options: BsonDocument = null) -> MongoWrite { return new MongoWrite("delete", MongoCollection.__deleting(filter, 1, options), false); }
+        static fn deleteMany(filter: BsonDocument, options: BsonDocument = null) -> MongoWrite { return new MongoWrite("delete", MongoCollection.__deleting(filter, 0, options), true); }
+
+        // The writes (by index) that can go in one command: neighbours of a kind, or not ordered, all of a kind.
+        static fn __runs(writes: Array<MongoWrite>, ordered: bool) -> Array<Array<int>> {
+            let out = new Array<Array<int>>();
+            if (ordered) {
+                for (i, w in writes) {
+                    if (i == 0 || w.kind != writes[i - 1].kind) { out.push(new Array<int>()); }
+                    out[out.size() - 1].push(i);
+                }
+                return out;
+            }
+            for (kind in ["insert", "update", "delete"]) {
+                let run = new Array<int>();
+                for (i, w in writes) { if (w.kind == kind) { run.push(i); } }
+                if (!run.isEmpty()) { out.push(run); }
+            }
+            return out;
+        }
+    }
+
+    // What a bulkWrite did. The counts are -1 when the writes were not acknowledged (w: 0).
+    class MongoBulkResult {
+        public inserted: long = 0
+        public matched: long = 0
+        public modified: long = 0
+        public deleted: long = 0
+        public upserted: long = 0
+        // The `_id`s of the documents to insert, and of those upserts inserted, by the write's index.
+        public insertedIds: HashMap<int, any> = new HashMap<int, any>()
+        public upsertedIds: HashMap<int, any> = new HashMap<int, any>()
+        constructor(acknowledged: bool) {
+            if (acknowledged) { return; }
+            self.inserted = -1;
+            self.matched = -1;
+            self.modified = -1;
+            self.deleted = -1;
+            self.upserted = -1;
+        }
+        // Adds what the answer `r` to the writes run[from..) says; the errors so far.
+        fn __add(kind: string, r: BsonDocument, run: Array<int>, from: int, before: MongoError) -> MongoError {
+            let n = r.getInt("n");
+            if (kind == "insert") { self.inserted += n; }
+            else if (kind == "delete") { self.deleted += n; }
+            else {
+                let ups = MongoDatabase.__documents(r, "upserted");
+                for (u in ups) {
+                    let i = from + u.getInt("index") as int;
+                    if (i >= 0 && i < run.size()) { self.upsertedIds.put(run[i], u.get("_id")); }
+                }
+                self.upserted += ups.size();
+                self.matched += n - ups.size();
+                self.modified += r.getInt("nModified");
+            }
+            let had = before == null ? 0 : before.writeErrors.size();
+            let e = MongoCollection.__gather(r, kind, 0, before);
+            if (e == null) { return null; }
+            for (j in had..e.writeErrors.size()) {
+                let w = e.writeErrors[j];
+                let i = from + w.index;
+                if (i >= 0 && i < run.size()) { w.index = run[i]; }
+            }
+            return e;
+        }
+        fn toString() -> string { return "inserted ${self.inserted}, matched ${self.matched}, modified ${self.modified}, deleted ${self.deleted}, upserted ${self.upserted}"; }
+    }
+}

@@ -1,0 +1,167 @@
+// mongo_auth.grav — the ways of signing in to MongoDB that are not SCRAM: a client certificate
+// (MONGODB-X509), a password as it is (PLAIN, for LDAP), AWS credentials (MONGODB-AWS) and a token
+// (MONGODB-OIDC); and the certificate a TLS client shows.
+import "std"
+import "std/net"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    %{
+    /* Has the client context `ctx` show the certificate, then any chain, and the key in the PEM text `pem`.
+       0, or what is wrong. (An encrypted key is tried with `password`; it is never asked for on the terminal.) */
+    static const char* grav_mongo_tls_cert(void* ctx, const char* pem, const char* password) {
+        const char* why = 0;
+        void* b = grav_ssl.BIO_new_mem_buf(pem, (int)strlen(pem));
+        void* cert = grav_ssl.PEM_read_bio_X509(b, 0, 0, 0);
+        void* key = 0;
+        if (!cert) why = "it has no certificate";
+        else if (grav_ssl.SSL_CTX_use_certificate(ctx, cert) != 1) why = "its certificate was refused";
+        for (void* x; !why && (x = grav_ssl.PEM_read_bio_X509(b, 0, 0, 0));)
+            grav_ssl.SSL_CTX_ctrl(ctx, 14 /* SSL_CTRL_EXTRA_CHAIN_CERT */, 0, x);
+        grav_ssl.BIO_free(b);
+        if (!why) {
+            b = grav_ssl.BIO_new_mem_buf(pem, (int)strlen(pem));
+            key = grav_ssl.PEM_read_bio_PrivateKey(b, 0, 0, (void*)password);
+            grav_ssl.BIO_free(b);
+            if (!key) why = strstr(pem, "ENCRYPTED") ? "its private key does not open with that password" : "it has no private key";
+            else if (grav_ssl.SSL_CTX_use_PrivateKey(ctx, key) != 1 || grav_ssl.SSL_CTX_check_private_key(ctx) != 1)
+                why = "its private key is not the certificate's";
+        }
+        if (key) grav_ssl.EVP_PKEY_free(key);
+        if (cert) grav_ssl.X509_free(cert);
+        grav_ssl.ERR_clear_error();
+        return why;
+    }
+    %}
+
+    // Credentials for MONGODB-AWS: an access key, and the session token that goes with a temporary one.
+    class MongoAwsCredentials {
+        public id: string
+        public secret: string
+        public token: string
+        constructor(id: string, secret: string, token: string = "") { self.id = id; self.secret = secret; self.token = token; }
+    }
+
+    class MongoAuth {
+        // Has the client context `ctx` show servers the certificate in the PEM file `path`, which holds its
+        // private key too (and the certificates between it and its authority, if any).
+        static fn showCertificate(ctx: TlsContext, path: string, password: string = "") {
+            if (ctx.isServer()) { throw new ValueError("a client context is wanted"); }
+            let pem = "";
+            try { pem = new File(path).read(); } catch (e: IOError) { throw new ValueError("cannot read the client certificate " + path + ": " + e.message()); }
+            let h = ctx.handle();
+            let why = %{ ({ const char* grav_w = grav_mongo_tls_cert(h, pem, password); grav_strdup(grav_w ? grav_w : ""); }) %} as string;
+            if (why != "") { throw new ValueError("cannot use the client certificate " + path + ": " + why); }
+        }
+
+        // Whether `mechanism` is one of these, whose users are not in a database of the server's.
+        static fn outside(mechanism: string) -> bool { return mechanism == "MONGODB-X509" || mechanism == "PLAIN" || mechanism == "MONGODB-AWS" || mechanism == "MONGODB-OIDC"; }
+        static fn knows(mechanism: string) -> bool { return mechanism == "SCRAM-SHA-256" || mechanism == "SCRAM-SHA-1" || MongoAuth.outside(mechanism); }
+
+        // Throws a ValueError when what `o` says of signing in does not go together.
+        static fn check(o: MongoOptions) {
+            let m = o.authMechanism;
+            if (m == "") { return; }
+            if (!MongoAuth.knows(m)) { throw new ValueError("authMechanism " + m + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC and PLAIN are"); }
+            if ((m == "PLAIN" || !MongoAuth.outside(m)) && o.user == "") { throw new ValueError("authMechanism " + m + " needs a user"); }
+            if (!MongoAuth.outside(m)) { return; }
+            if (m != "PLAIN" && o.authSource != "" && o.authSource != "$external") { throw new ValueError("authMechanism " + m + " goes with authSource $external, not " + o.authSource); }
+            if ((m == "MONGODB-X509" || m == "MONGODB-OIDC") && o.password != "") { throw new ValueError("authMechanism " + m + " takes no password"); }
+            if (m == "MONGODB-X509" && !o.tls) { throw new ValueError("authMechanism MONGODB-X509 needs tls=true, and a certificate"); }
+            if (m == "MONGODB-X509" && o.tlsContext == null && o.tlsCertificateKeyFile == "") { throw new ValueError("authMechanism MONGODB-X509 needs tlsCertificateKeyFile"); }
+            if (m == "MONGODB-AWS" && (o.user == "") != (o.password == "")) { throw new ValueError("authMechanism MONGODB-AWS takes an access key and its secret as user and password, or neither"); }
+            if (m == "MONGODB-OIDC" && o.oidcToken == null) { throw new ValueError("authMechanism MONGODB-OIDC needs MongoOptions.oidcToken: a function that gives a token"); }
+        }
+
+        // Signs `c` in with the mechanism `m`, one of these.
+        static fn signIn(c: MongoConnection, o: MongoOptions, m: string, keys: HashMap<string, Bytes>, lock: Mutex) {
+            if (m == "MONGODB-X509") {
+                // (the certificate was shown in the TLS handshake; without a user, its subject is one)
+                let b = bson("authenticate", 1, "mechanism", m);
+                if (o.user != "") { b.set("user", o.user); }
+                c.command("$external", b, "authenticate");
+            }
+            else if (m == "PLAIN") {
+                let b = new Bytes().appendByte(0).appendString(o.user).appendByte(0).appendString(o.password);
+                MongoAuth.finished(c.command(o.__authSource(), bson("saslStart", 1, "mechanism", m, "payload", b), "saslStart"));
+            }
+            else if (m == "MONGODB-AWS") { MongoAuth.aws(c, o); }
+            else { MongoAuth.oidc(c, o, keys, lock); }
+        }
+        private static fn finished(r: BsonDocument) { if (!r.getBool("done")) { throw MongoAuth.bad("the server does not finish"); } }
+        private static fn bad(why: string) -> MongoError { return new MongoError("signing in to the server failed: " + why, 18, "AuthenticationFailed", "saslContinue"); }
+
+        // ── OIDC ─────────────────────────────────────────────────────────────────
+        private static fn oidc(c: MongoConnection, o: MongoOptions, keys: HashMap<string, Bytes>, lock: Mutex) {
+            lock.lock();
+            let kept = keys.getOr("oidc", null);
+            lock.unlock();
+            if (kept != null) {
+                try { MongoAuth.present(c, kept); return; } catch (e: MongoError) { if (e.code != 18) { throw e; } }
+                MongoAuth.__forget(keys, lock);                             // (it has expired: a new one, then)
+            }
+            let ask = o.oidcToken;
+            let token = ask();
+            if (token == "") { throw MongoAuth.bad("the oidcToken function gave no token"); }
+            let b = Bytes.fromString(token);
+            MongoAuth.present(c, b);
+            lock.lock();
+            keys.put("oidc", b);
+            lock.unlock();
+        }
+        private static fn present(c: MongoConnection, token: Bytes) {
+            MongoAuth.finished(c.command("$external", bson("saslStart", 1, "mechanism", "MONGODB-OIDC", "payload", bson("jwt", token.toString()).toBytes()), "saslStart"));
+        }
+        // Forgets the token: the server wants a new one.
+        static fn __forget(keys: HashMap<string, Bytes>, lock: Mutex) { lock.lock(); keys.remove("oidc"); lock.unlock(); }
+
+        // ── AWS ──────────────────────────────────────────────────────────────────
+        private static fn aws(c: MongoConnection, o: MongoOptions) {
+            let who: MongoAwsCredentials = null;
+            if (o.user != "") { who = new MongoAwsCredentials(o.user, o.password, o.awsSessionToken); }
+            else if (o.awsCredentials != null) { let ask = o.awsCredentials; who = ask(); }
+            else { who = new MongoAwsCredentials(env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"), env("AWS_SESSION_TOKEN")); }
+            if (who == null || who.id == "" || who.secret == "") {
+                throw MongoAuth.bad("no AWS credentials: they are the URI's user and password, MongoOptions.awsCredentials, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment");
+            }
+            let nonce = Crypto.randomBytes(32);
+            let r = c.command("$external", bson("saslStart", 1, "mechanism", "MONGODB-AWS", "payload", bson("r", nonce, "p", 110).toBytes()), "saslStart");
+            let theirs: BsonDocument = null;
+            try { theirs = Bson.decode(r.getBytes("payload")); } catch (e: ValueError) { throw MongoAuth.bad("its first message is not a good one"); }
+            let both = theirs.getBytes("s");
+            let host = theirs.getString("h");
+            if (both == null || both.size() != 64 || !Crypto.equals(both.slice(0, 32), nonce)) { throw MongoAuth.bad("its nonce does not start with ours"); }
+            let now = DateTime.now().formatUtc("%Y%m%dT%H%M%SZ");
+            let b = bson("a", MongoAuth.__sign(who, host, Base64.encodeBytes(both), now), "d", now);
+            if (who.token != "") { b.set("t", who.token); }
+            MongoAuth.finished(c.command("$external", bson("saslContinue", 1, "conversationId", r.get("conversationId"), "payload", b.toBytes()), "saslContinue"));
+        }
+        // The region that the STS host the server names is in; a MongoError when it is not a host name.
+        static fn __region(host: string) -> string {
+            let parts = Str.split(host, ".");
+            let good = host != "" && host.length <= 255;
+            for (p in parts) { if (p == "") { good = false; } }
+            for (ch in Bytes.fromString(Str.lower(host))) { if (!((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 46)) { good = false; } }
+            if (!good) { throw MongoAuth.bad("it names a bad STS host"); }
+            return host == "sts.amazonaws.com" || parts.size() == 1 ? "us-east-1" : parts[1];
+        }
+        // The Authorization header of the STS request GetCallerIdentity at the time `now` (AWS Signature
+        // Version 4): the server sends that request to AWS, to be told who we are. The secret stays here.
+        static fn __sign(who: MongoAwsCredentials, host: string, nonce: string, now: string) -> string {
+            let region = MongoAuth.__region(host);
+            let body = "Action=GetCallerIdentity&Version=2011-06-15";
+            let heads = "content-length:${body.length}\ncontent-type:application/x-www-form-urlencoded\nhost:" + host + "\nx-amz-date:" + now + "\n" +
+                        (who.token == "" ? "" : "x-amz-security-token:" + who.token + "\n") + "x-mongodb-gs2-cb-flag:n\nx-mongodb-server-nonce:" + nonce + "\n";
+            let names = "content-length;content-type;host;x-amz-date;" + (who.token == "" ? "" : "x-amz-security-token;") + "x-mongodb-gs2-cb-flag;x-mongodb-server-nonce";
+            let request = "POST\n/\n\n" + heads + "\n" + names + "\n" + Hash.sha256(body);
+            let day = now[..8];
+            let scope = day + "/" + region + "/sts/aws4_request";
+            let key = Bytes.fromString("AWS4" + who.secret);
+            for (part in [day, region, "sts", "aws4_request"]) { key = Crypto.hmac("sha256", key, Bytes.fromString(part)); }
+            let sign = Crypto.hmac("sha256", key, Bytes.fromString("AWS4-HMAC-SHA256\n" + now + "\n" + scope + "\n" + Hash.sha256(request))).toHex();
+            return "AWS4-HMAC-SHA256 Credential=" + who.id + "/" + scope + ", SignedHeaders=" + names + ", Signature=" + sign;
+        }
+    }
+}

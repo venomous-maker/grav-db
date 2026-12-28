@@ -1,0 +1,2224 @@
+// mongo.grav — MongoDB servers (3.6 and later), speaking their wire protocol directly:
+// no client library is needed.
+//
+//   let client = MongoClient.open("mongodb://app:secret@localhost/shop?authSource=admin")
+//   let users = client.database("shop").collection("users")
+//   let id = users.insertOne(bson("email", "ada@example.com", "age", 36))
+//   for (u in users.find(bson("age", bson("$gt", 18)), sort: bson("age", -1), limit: 10)) {
+//       print(u.getString("email") + " ${u.getInt("age")}")
+//   }
+//   users.updateOne(bson("_id", id), bson("$inc", bson("age", 1)))
+//
+// MongoDB is not an SQL database, so this is not a Connection: a MongoClient holds the
+// connections (a pool: threads share one client), hands out databases and collections,
+// and documents are BsonDocuments (see bson.grav). What the server refuses is a
+// MongoError, which is a DbError too.
+//
+// Messages are OP_MSG, a command and its answer at a time. An answer is checked before
+// anything reads it: its length against a limit, its header against the request, and its
+// BSON all through; a connection whose answer is not right is closed.
+import "std"
+import "std/net"
+import "database.grav"
+import "bson.grav"
+import "mongo_servers.grav"
+import "mongo_session.grav"
+import "mongo_bulk.grav"
+import "mongo_compress.grav"
+import "mongo_auth.grav"
+import "mongo_stream.grav"
+
+namespace db {
+
+    %{
+    /* CRC-32C, for the messages that carry one. */
+    static uint32_t grav_mongo_crc(const grav_u8* p, long long n) {
+        uint32_t c = ~0u;
+        for (long long i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = c >> 1 ^ (0x82f63b78u & (0u - (c & 1))); }
+        return ~c;
+    }
+    /* %XX decoded; 0 when a % is not followed by two hexadecimal digits, or makes a NUL. */
+    static const char* grav_mongo_unescape(const char* s) {
+        char* o = grav_str_new(strlen(s));
+        size_t n = 0;
+        for (; *s; s++) {
+            if (*s != '%') { o[n++] = *s; continue; }
+            if (strspn(s + 1, "0123456789abcdefABCDEF") < 2) { grav_str_free(o); return 0; }
+            char h[3] = { s[1], s[2], 0 };
+            if (!(o[n++] = (char)strtol(h, 0, 16))) { grav_str_free(o); return 0; }
+            s += 2;
+        }
+        o[n] = 0;
+        return o;
+    }
+    %}
+
+    // One failed write of a command that made several: which one (from 0, in the order given), and why.
+    class MongoWriteError {
+        public index: int
+        public code: int
+        public message: string
+        // The whole of what the server says about it (keyPattern and keyValue for a duplicate key).
+        public details: BsonDocument
+        constructor(index: int, details: BsonDocument) {
+            self.index = index;
+            self.code = details.getInt("code") as int;
+            self.message = details.getString("errmsg");
+            self.details = details;
+        }
+        fn toString() -> string { return "write ${self.index}: " + self.message; }
+    }
+
+    // A command MongoDB refused, a write that failed, or a server that cannot be reached or
+    // does not answer as it should. `code` and `codeName` are the server's (11000,
+    // "DuplicateKey"; 0 and "" when it gives none); for failures on this side the ones the server
+    // itself uses for them: 6 HostUnreachable, 89 NetworkTimeout, 9001 SocketException,
+    // 17 ProtocolError. `sql` is the command's name ("insert").
+    class MongoError extends DbError {
+        public codeName: string
+        // The writes that failed, of an insert, update or delete.
+        public writeErrors: Array<MongoWriteError> = new Array<MongoWriteError>()
+        // The writes were made, but not acknowledged as the write concern asks: the server's
+        // {code, codeName, errmsg}; null otherwise.
+        public writeConcernError: BsonDocument = null
+        // How many documents insertMany had inserted.
+        public inserted: long = 0
+        // What bulkWrite had done before the error (null for other operations).
+        public bulk: MongoBulkResult = null
+        // The server's whole answer (null when there was none).
+        public response: BsonDocument = null
+        private labels: Array<string> = null      // those given on this side
+        // Whether there was no server to send the command to.
+        public __unselected: bool = false
+        constructor(m: string, code: int, codeName: string, command: string) {
+            super(m, code, command);
+            self.codeName = codeName;
+        }
+        // "MongoError".
+        public fn kind() -> string { return "MongoError"; }
+        // Whether a unique index refused a write, also when it is not the first that failed.
+        fn isDuplicateKey() -> bool {
+            for (w in self.writeErrors) { if (MongoError.duplicate(w.code)) { return true; } }
+            return MongoError.duplicate(self.code);
+        }
+        private static fn duplicate(code: int) -> bool { return code == 11000 || code == 11001 || code == 12582; }
+        // Whether the connection failed (the command may have run or not), rather than the command.
+        fn isNetwork() -> bool { return self.response == null && (self.code == 6 || self.code == 89 || self.code == 9001 || self.code == 17); }
+        // Whether the server marks the error so ("TransientTransactionError", "RetryableWriteError").
+        fn hasLabel(label: string) -> bool {
+            if (self.labels != null && self.labels.contains(label)) { return true; }
+            let all = self.response == null ? null : self.response.getArray("errorLabels");
+            if (all == null) { return false; }
+            for (x in all) { if (x is string && x as string == label) { return true; } }
+            return false;
+        }
+        fn __label(label: string) {
+            if (self.labels == null) { self.labels = new Array<string>(); }
+            if (!self.labels.contains(label)) { self.labels.push(label); }
+        }
+        // Whether `code` says that the server is no primary (any more), or is on its way down.
+        static fn __moved(code: int) -> bool {
+            return code == 10107 || code == 13435 || code == 10058 || code == 11600 || code == 11602 || code == 13436 || code == 189 || code == 91;
+        }
+        // Whether the same command may do better a moment later.
+        fn __passing() -> bool {
+            let c = self.code;
+            return MongoError.__moved(c) || c == 7 || c == 6 || c == 89 || c == 9001 || c == 262;
+        }
+        // The error an answer that is not ok holds.
+        static fn __of(r: BsonDocument, command: string) -> MongoError {
+            let m = r.getString("errmsg");
+            let e = new MongoError(m == "" ? "the command failed" : m, MongoError.codeOf(r), r.getString("codeName"), command);
+            e.response = r.copy();
+            return e;
+        }
+        static fn codeOf(r: BsonDocument) -> int { let c = r.get("code"); return c is long ? (c as long) as int : 0; }
+    }
+
+    // How many members must have a write before it counts as done. `w` is a number of
+    // members (0: do not even wait for an answer), "majority", a name the replica set
+    // defines, or null for the server's default.
+    class WriteConcern {
+        public w: any
+        public journal: bool?
+        // How long the server waits for the members, in ms (0: as long as it takes).
+        public timeoutMs: long
+        constructor(w: any = null, journal: bool? = null, timeoutMs: long = 0) {
+            if (w is long && w as long < 0 as long) { throw new ValueError("a write concern's w is not negative: ${w}"); }
+            if (w != null && !(w is long) && !(w is string)) { throw new ValueError("a write concern's w is a number or a string, not ${w}"); }
+            if (w is long && w as long == 0 as long && journal == true) { throw new ValueError("a write concern of w: 0 cannot ask for the journal"); }
+            self.w = w;
+            self.journal = journal;
+            self.timeoutMs = timeoutMs;
+        }
+        static fn majority() -> WriteConcern { return new WriteConcern("majority"); }
+        // Whether writes are answered.
+        fn acknowledged() -> bool { let w = self.w; return !(w is long && w as long == 0 as long); }
+        // As the server takes it; null when it is all defaults.
+        fn toDocument() -> BsonDocument {
+            let d = new BsonDocument();
+            if (self.w != null) { d.set("w", self.w); }
+            let j = self.journal;
+            if (j != null) { d.set("j", j); }
+            if (self.timeoutMs > 0) { d.set("wtimeout", self.timeoutMs); }
+            return d.isEmpty() ? null : d;
+        }
+    }
+
+    // Which members of a replica set may answer reads: "primary" (only it), "primaryPreferred" (a secondary
+    // when there is no primary), "secondary", "secondaryPreferred" (the primary when there is no secondary)
+    // or "nearest" (any of those that answer quickest). Secondaries may be a little behind.
+    class ReadPreference {
+        public mode: string
+        // Sets of tags, tried in order: [bson("dc", "ny"), bson()].
+        public tags: Array<BsonDocument>
+        // How far a secondary may be behind (-1: any; else 90 or more).
+        public maxStalenessSeconds: long
+        constructor(mode: string, tags: Array<BsonDocument> = null, maxStalenessSeconds: long = -1) {
+            for (m in ["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"]) {
+                if (Str.equalsIgnoreCase(m, mode)) { self.mode = m; }
+            }
+            if (self.mode == "") { throw new ValueError("not a read preference: '" + mode + "'"); }
+            if (self.mode == "primary" && ((tags != null && !tags.isEmpty()) || maxStalenessSeconds > 0)) { throw new ValueError("the read preference primary takes no tags or staleness"); }
+            self.tags = tags;
+            self.maxStalenessSeconds = maxStalenessSeconds;
+        }
+        fn toDocument() -> BsonDocument {
+            let d = bson("mode", self.mode);
+            let tags = self.tags;
+            if (tags != null && !tags.isEmpty()) { d.set("tags", tags); }
+            if (self.maxStalenessSeconds > 0) { d.set("maxStalenessSeconds", self.maxStalenessSeconds); }
+            return d;
+        }
+    }
+
+    // A server to connect to: a name or address with a port, or a Unix socket's path.
+    class MongoHost {
+        public host: string
+        public port: int
+        constructor(host: string, port: int = 27017) { self.host = host; self.port = port; }
+        fn isSocket() -> bool { return Str.startsWith(self.host, "/"); }
+        fn toString() -> string { return self.isSocket() ? self.host : (Str.contains(self.host, ":") ? "[" + self.host + "]" : self.host) + ":${self.port}"; }
+    }
+
+    // What MongoClient.connect takes; MongoOptions.parse makes one from a URI.
+    class MongoOptions {
+        // The servers to try, in order.
+        public hosts: Array<MongoHost> = new Array<MongoHost>()
+        public user: string = ""
+        public password: string = ""
+        // The database client.database() gives without a name ("" is "test").
+        public database: string = ""
+        // The database that knows the user ("": `database`, or else "admin").
+        public authSource: string = ""
+        // "SCRAM-SHA-256", "SCRAM-SHA-1", or "" for the better of these that the server has for the user; or
+        // "MONGODB-X509" (the client certificate), "MONGODB-AWS" (user and password are an access key and its
+        // secret, or see awsCredentials), "MONGODB-OIDC" (see oidcToken) or "PLAIN" (LDAP; it sends the
+        // password as it is, so use it with TLS only).
+        public authMechanism: string = ""
+        // Of MONGODB-AWS: the session token that goes with a temporary access key.
+        public awsSessionToken: string = ""
+        // Of MONGODB-AWS without a user: gives the credentials, for each new connection (null: they are in
+        // the environment, as AWS_ACCESS_KEY_ID and so on).
+        public awsCredentials: fn() -> MongoAwsCredentials = null
+        // Of MONGODB-OIDC: gives an access token; asked again when the server takes the last one no more. Threads
+        // may call it at the same time.
+        public oidcToken: fn() -> string = null
+        public tls: bool = false
+        // Accepts any certificate: encrypted, but anyone may be at the other end.
+        public tlsInsecure: bool = false
+        // A PEM file of certificate authorities to trust besides the system's.
+        public tlsCAFile: string = ""
+        // A PEM file with the certificate this client shows and its private key, and the key's password if it has one.
+        public tlsCertificateKeyFile: string = ""
+        public tlsCertificateKeyFilePassword: string = ""
+        // Instead of all those: a client context of the program's own (see MongoAuth.showCertificate).
+        public tlsContext: TlsContext = null
+        // How long connecting may take, sign-in included, and each answer after that (0: any time), in ms.
+        public connectTimeoutMs: int = 10000
+        public socketTimeoutMs: int = 0
+        // The most connections open at once, and how long a thread waits for one (0: any time).
+        public maxPoolSize: int = 100
+        public waitQueueTimeoutMs: long = 0
+        // How messages may be compressed, best first: "zstd", "snappy", "zlib"; the first that the server has too
+        // is used (empty: none). And how hard zlib tries: 0 to 9, or -1 for its usual way.
+        public compressors: Array<string> = new Array<string>()
+        public zlibLevel: int = -1
+        // The longest message to accept from the server, in bytes.
+        public maxMessageBytes: int = 48000000
+        // A name for this program in the server's logs.
+        public appName: string = ""
+        // The replica set the server must belong to ("": any, or none).
+        public replicaSet: string = ""
+        // Talks to the one server named and no other, also when it is a member of a replica set,
+        // and reads from it even when it is a secondary.
+        public directConnection: bool = false
+        // How long an operation waits for a server that will do (while a new primary is elected), in ms.
+        public serverSelectionTimeoutMs: int = 30000
+        // How often the members of a replica set are asked how they are, while the client is in use, in ms.
+        public heartbeatMs: int = 10000
+        // How much slower than the quickest member one may be, and be read from still, in ms.
+        public localThresholdMs: int = 15
+        // Whether a write (of one statement; not updateMany or deleteMany) and a read are tried a second
+        // time when the connection fails or there is a new primary. Writes are, on replica sets and
+        // mongos, in a way that never makes them twice.
+        public retryWrites: bool = true
+        public retryReads: bool = true
+        // Of a mongodb+srv:// URI: the name whose DNS records tell the servers and some options ("": none), the
+        // service asked for, and how many of the servers to use at most (0: all).
+        public srvHost: string = ""
+        public srvServiceName: string = "mongodb"
+        public srvMaxHosts: int = 0
+        // The name servers to ask for those (null: the system's).
+        public dns: DnsResolver = null
+        public writeConcern: WriteConcern = new WriteConcern()
+        public readPreference: ReadPreference = new ReadPreference("primary")
+        // "local", "majority", ... ("": the server's default).
+        public readConcern: string = ""
+        // Options of the URI that this driver does not know, and so ignores.
+        public ignored: Array<string> = new Array<string>()
+
+        constructor() {}
+
+        // From "mongodb://user:password@host1:27017,host2/database?option=value&...", or
+        // "mongodb+srv://user:password@name/..." with one name, whose servers DNS knows (resolve() asks
+        // it). Escape any of `:/?#[]@%` in the user and password as %XX. ValueError when it is not
+        // a good one (never quoting the password).
+        static fn parse(uri: string) -> MongoOptions {
+            let srv = Str.startsWith(uri, "mongodb+srv://");
+            if (!srv && !Str.startsWith(uri, "mongodb://")) { throw new ValueError("a MongoDB URI starts with mongodb:// or mongodb+srv://"); }
+            let o = new MongoOptions();
+            o.tls = srv;                                                    // (unless it says otherwise)
+            let rest = srv ? uri[14..] : uri[10..];
+            let end = Str.indexOfAny(rest, "/?");
+            let where = end < 0 ? rest : rest[..end];
+            let tail = end < 0 ? "" : rest[end..];
+            let at = Str.lastIndexOf(where, "@");
+            if (at >= 0) {
+                let who = where[..at];
+                where = where[at + 1..];
+                let colon = Str.indexOf(who, ":");
+                let pass = colon < 0 ? "" : who[colon + 1..];
+                if (Str.contains(who, "@") || Str.contains(pass, ":")) { throw new ValueError("the user and password in a MongoDB URI need any of :/?#[]@% written as %XX"); }
+                o.user = MongoOptions.unescape(colon < 0 ? who : who[..colon], "user");
+                o.password = MongoOptions.unescape(pass, "password");
+                if (o.user == "") { throw new ValueError("the MongoDB URI has an empty user name"); }
+            }
+            if (srv) { o.srvHost = MongoOptions.srvName(where); }
+            else { for (h in Str.split(where, ",")) { o.hosts.push(MongoOptions.__hostOf(h)); } }
+            let query = "";
+            let q = Str.indexOf(tail, "?");
+            if (q >= 0) { query = tail[q + 1..]; tail = tail[..q]; }
+            if (tail.length > 1) {
+                o.database = MongoOptions.unescape(tail[1..], "database");
+                if (Str.indexOfAny(o.database, "/\\ \"$.") >= 0) { throw new ValueError("not a database name: '" + o.database + "'"); }
+            }
+            o.readQuery(query, srv);
+            return o;
+        }
+        private static fn srvName(where: string) -> string {
+            if (Str.contains(where, ",")) { throw new ValueError("a mongodb+srv:// URI takes one name, not several"); }
+            // (not quoting it: see __hostOf)
+            if (Str.contains(where, ":")) { throw new ValueError("a mongodb+srv:// URI takes a name without a port; is a character of the password not escaped?"); }
+            let name = Str.lower(MongoOptions.unescape(where, "host"));
+            if (Str.endsWith(name, ".")) { name = name[..name.length - 1]; }
+            for (label in Str.split(name, ".")) { if (label == "" || label.length > 63) { throw new ValueError("the mongodb+srv:// URI has a bad name: '" + name + "'"); } }
+            return name;
+        }
+        // Asks DNS for the servers of a mongodb+srv:// URI, and for the options kept there (authSource and
+        // replicaSet; the URI's own go before them). MongoClient.open does this. A MongoError when DNS cannot be
+        // asked, a ValueError when what it says is not allowed.
+        fn resolve() {
+            let name = self.srvHost;
+            if (name == "") { return; }
+            let dns = self.dns == null ? DnsResolver.systemResolver() : self.dns;
+            let found: Array<DnsRecord> = null;
+            let texts: Array<DnsRecord> = null;
+            try {
+                found = dns.lookup("_" + self.srvServiceName + "._tcp." + name, "SRV");
+                texts = dns.lookup(name, "TXT");
+            } catch (e: Exception) { if (e is ValueError) { throw e; } throw new MongoError("cannot look up " + name + ": " + e.message(), 6, "HostUnreachable", "hello"); }
+            if (found.isEmpty()) { throw new ValueError("DNS has no servers for " + name + " (SRV records of _" + self.srvServiceName + "._tcp." + name + ")"); }
+            // Whoever can answer for DNS must not send the client, and its password, just anywhere: the servers
+            // are of the same domain as the name, or for a name of one or two parts, under it.
+            let parts = Str.split(name, ".");
+            let domain = parts.size() >= 3 ? name[parts[0].length..] : "." + name;
+            let hosts = new Array<MongoHost>();
+            for (r in found) {
+                let h = Str.lower(r.target());
+                if (Str.endsWith(h, ".")) { h = h[..h.length - 1]; }
+                if (!Str.endsWith(h, domain) || h.length == domain.length) { throw new ValueError("DNS names the server '" + h + "' for " + name + ", which is not in its domain"); }
+                if (r.port < 1) { throw new ValueError("DNS names a server without a port for " + name); }
+                hosts.push(new MongoHost(h, r.port));
+            }
+            if (texts.size() > 1) { throw new ValueError("DNS has ${texts.size()} TXT records for " + name + ": there may be one"); }
+            if (texts.size() == 1) {
+                for (part in Str.split(texts[0].data, "&")) {
+                    if (part == "") { continue; }
+                    let eq = Str.indexOf(part, "=");
+                    if (eq < 1 || eq == part.length - 1) { throw new ValueError("the TXT record of " + name + " has an option without a value"); }
+                    let v = MongoOptions.unescape(part[eq + 1..], "TXT record");
+                    switch (Str.lower(part[..eq])) {
+                        case "authsource": { if (self.authSource == "") { self.authSource = v; } }
+                        case "replicaset": { if (self.replicaSet == "") { self.replicaSet = v; } }
+                        case "loadbalanced": { if (MongoOptions.yes("loadBalanced", v)) { throw new ValueError("the TXT record of " + name + " asks for loadBalanced, which is not supported"); } }
+                        default: throw new ValueError("the TXT record of " + name + " has an option other than authSource and replicaSet: " + part[..eq])
+                    }
+                }
+            }
+            if (self.srvMaxHosts > 0) {
+                if (self.replicaSet != "") { throw new ValueError("srvMaxHosts does not go with a replica set"); }
+                for (i in hosts.size() - 1..0 step -1) { hosts.swap(i, (Crypto.randomBytes(4).readUint(0, 4) % (i + 1)) as int); }
+                while (hosts.size() > self.srvMaxHosts) { hosts.pop(); }
+            }
+            self.hosts = hosts;
+        }
+        private static fn unescape(s: string, what: string) -> string {
+            if (%{ ({ const char* grav_u = grav_mongo_unescape(s); int grav_bad = !grav_u; if (grav_u) grav_str_free(grav_u); grav_bad; }) %} as bool) {
+                throw new ValueError("the MongoDB URI's " + what + " has a % that is not an escape: write it as %25");
+            }
+            return %{ grav_mongo_unescape(s) %} as string;
+        }
+        static fn __hostOf(text: string) -> MongoHost {
+            let host = text;
+            let port = "";
+            let had = false;
+            if (Str.startsWith(text, "[")) {
+                let close = Str.indexOf(text, "]");
+                if (close < 0) { throw new ValueError("the MongoDB URI has an unclosed IPv6 address"); }
+                host = text[1..close];
+                let after = text[close + 1..];
+                if (after != "") {
+                    if (!Str.startsWith(after, ":")) { throw new ValueError("the MongoDB URI has a bad host: '" + text + "'"); }
+                    had = true;
+                    port = after[1..];
+                }
+            } else {
+                let colon = Str.indexOf(text, ":");
+                if (colon >= 0) { host = text[..colon]; port = text[colon + 1..]; had = true; }
+                host = MongoOptions.unescape(host, "host");
+            }
+            if (host == "") { throw new ValueError("the MongoDB URI has an empty host name"); }
+            if (Str.startsWith(host, "/")) { if (had) { throw new ValueError("a Unix socket has no port"); } return new MongoHost(host, 0); }
+            if (!had) { return new MongoHost(Str.lower(host)); }
+            let p = Str.isDigits(port) && port.length <= 5 ? Format.toIntOr(port, 0) : 0;
+            // (not quoting it: an unescaped / in a password makes the rest of it look like a port)
+            if (p < 1 || p > 65535) { throw new ValueError("the MongoDB URI has a bad port (1 to 65535); is a character of the password not escaped?"); }
+            return new MongoHost(Str.lower(host), p);
+        }
+        private static fn yes(name: string, v: string) -> bool {
+            if (v == "true") { return true; }
+            if (v == "false") { return false; }
+            throw new ValueError("the MongoDB URI's " + name + " is true or false, not '" + v + "'");
+        }
+        private static fn count(name: string, v: string) -> int {
+            let n = Str.isDigits(v) ? Format.toLongOr(v, -1) : -1;
+            if (n < 0 || n > 2147483647) { throw new ValueError("the MongoDB URI's " + name + " is a whole number, not '" + v + "'"); }
+            return n as int;
+        }
+        private fn readQuery(query: string, srv: bool) {
+            let w: any = null;
+            let journal: bool? = null;
+            let wait = 0;
+            let mode = "primary";
+            let tags = new Array<BsonDocument>();
+            let stale = -1 as long;
+            for (part in Str.split(query, "&")) {
+                if (part == "") { continue; }
+                let eq = Str.indexOf(part, "=");
+                if (eq < 1 || eq == part.length - 1) { throw new ValueError("the MongoDB URI has an option without a value"); }
+                let name = part[..eq];
+                let v = MongoOptions.unescape(part[eq + 1..], name);
+                switch (Str.lower(name)) {
+                    case "authsource": self.authSource = v
+                    case "authmechanism": {
+                        if (!MongoAuth.knows(v)) { throw new ValueError("authMechanism " + v + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC and PLAIN are"); }
+                        self.authMechanism = v;
+                    }
+                    case "authmechanismproperties": {
+                        for (pair in Str.split(v, ",")) {
+                            let c = Str.indexOf(pair, ":");
+                            if (c < 1) { throw new ValueError("the MongoDB URI's authMechanismProperties are NAME:value"); }
+                            // (others are Kerberos's, or name a place to get an OIDC token: oidcToken does that)
+                            if (Str.upper(pair[..c]) != "AWS_SESSION_TOKEN") { throw new ValueError("the MongoDB URI's authMechanismProperties has " + pair[..c] + ", which is not supported: AWS_SESSION_TOKEN is"); }
+                            self.awsSessionToken = pair[c + 1..];
+                        }
+                    }
+                    case "compressors": {
+                        for (c in Str.split(v, ",")) {
+                            if (MongoCompressor.id(c) == 0) { self.ignored.push("compressors=" + c); }
+                            else if (!self.compressors.contains(c)) { self.compressors.push(c); }
+                        }
+                    }
+                    case "zlibcompressionlevel": {
+                        self.zlibLevel = v == "-1" ? -1 : MongoOptions.count(name, v);
+                        if (self.zlibLevel > 9) { throw new ValueError("the MongoDB URI's zlibCompressionLevel is -1 to 9"); }
+                    }
+                    case "tls", "ssl": self.tls = MongoOptions.yes(name, v)
+                    case "tlsinsecure", "tlsallowinvalidcertificates": self.tlsInsecure = MongoOptions.yes(name, v)
+                    case "tlscafile": self.tlsCAFile = v
+                    case "tlscertificatekeyfile": self.tlsCertificateKeyFile = v
+                    case "tlscertificatekeyfilepassword": self.tlsCertificateKeyFilePassword = v
+                    case "connecttimeoutms": self.connectTimeoutMs = MongoOptions.count(name, v)
+                    case "sockettimeoutms": self.socketTimeoutMs = MongoOptions.count(name, v)
+                    case "maxpoolsize": { let n = MongoOptions.count(name, v); self.maxPoolSize = n == 0 ? 1000000 : n; }   // (0: no limit)
+                    case "waitqueuetimeoutms": self.waitQueueTimeoutMs = MongoOptions.count(name, v)
+                    case "appname": self.appName = v
+                    case "replicaset": self.replicaSet = v
+                    case "directconnection": self.directConnection = MongoOptions.yes(name, v)
+                    case "serverselectiontimeoutms": self.serverSelectionTimeoutMs = MongoOptions.count(name, v)
+                    case "heartbeatfrequencyms": {
+                        self.heartbeatMs = MongoOptions.count(name, v);
+                        if (self.heartbeatMs < 500) { throw new ValueError("the MongoDB URI's heartbeatFrequencyMS is 500 or more"); }
+                    }
+                    case "localthresholdms": self.localThresholdMs = MongoOptions.count(name, v)
+                    case "retrywrites": self.retryWrites = MongoOptions.yes(name, v)
+                    case "retryreads": self.retryReads = MongoOptions.yes(name, v)
+                    case "srvservicename", "srvmaxhosts": {
+                        if (!srv) { throw new ValueError("the MongoDB URI's " + name + " is for mongodb+srv:// only"); }
+                        if (Str.lower(name) == "srvmaxhosts") { self.srvMaxHosts = MongoOptions.count(name, v); } else { self.srvServiceName = v; }
+                    }
+                    case "w": { if (Str.isDigits(v)) { w = MongoOptions.count(name, v); } else { w = v; } }
+                    case "journal": journal = MongoOptions.yes(name, v)
+                    case "wtimeoutms": wait = MongoOptions.count(name, v)
+                    case "readpreference": mode = v
+                    case "maxstalenessseconds": stale = v == "-1" ? -1 : MongoOptions.count(name, v)
+                    case "readpreferencetags": {
+                        let set = new BsonDocument();
+                        for (t in Str.split(v, ",")) {
+                            if (t == "") { continue; }
+                            let c = Str.indexOf(t, ":");
+                            if (c < 1) { throw new ValueError("the MongoDB URI's readPreferenceTags are name:value, not '" + t + "'"); }
+                            set.set(t[..c], t[c + 1..]);
+                        }
+                        tags.push(set);
+                    }
+                    case "readconcernlevel": self.readConcern = v
+                    // (ignoring these would connect otherwise than was asked for)
+                    case "tlsallowinvalidhostnames", "proxyhost":
+                        throw new ValueError("the MongoDB URI's " + name + " is not supported")
+                    case "loadbalanced": { if (MongoOptions.yes(name, v)) { throw new ValueError("the MongoDB URI's loadBalanced is not supported"); } }
+                    default: self.ignored.push(name)
+                }
+            }
+            if (self.directConnection && srv) { throw new ValueError("directConnection does not go with mongodb+srv://"); }
+            if (self.srvMaxHosts > 0 && self.replicaSet != "") { throw new ValueError("srvMaxHosts does not go with a replica set"); }
+            if (self.directConnection && self.hosts.size() > 1) { throw new ValueError("directConnection takes one host, not ${self.hosts.size()}"); }
+            if (!Str.contains(self.authMechanism, "OIDC")) { MongoAuth.check(self); }      // (that needs what a URI cannot say)
+            self.writeConcern = new WriteConcern(w, journal, wait);
+            self.readPreference = new ReadPreference(mode, tags, stale);
+        }
+        fn __authSource() -> string {
+            if (self.authSource == "" && MongoAuth.outside(self.authMechanism) && (self.authMechanism != "PLAIN" || self.database == "")) { return "$external"; }
+            return self.authSource != "" ? self.authSource : self.database != "" ? self.database : "admin";
+        }
+    }
+
+    // SCRAM (RFC 5802, RFC 7677): proving the password without sending it, and checking that
+    // the server knows it too.
+    class MongoScram {
+        // Hi(): PBKDF2 with the HMAC of `hash`, one block of it.
+        static fn derive(hash: string, password: string, salt: Bytes, rounds: int) -> Bytes {
+            let key = Bytes.fromString(password);
+            let u = Crypto.hmac(hash, key, salt.copy().appendUint(1, 4));
+            let out = u.copy();
+            let n = out.size();
+            for (_i in 1..rounds) {
+                u = Crypto.hmac(hash, key, u);
+                let a = out.rawData();
+                let b = u.rawData();
+                %{ for (int grav_i = 0; grav_i < n; grav_i++) a[grav_i] ^= b[grav_i]; %};
+            }
+            return out;
+        }
+        // The password as RFC 4013 (SASLprep) has it: one text for the ways of typing it.
+        static fn prepare(password: string) -> string {
+            if (%{ ({ const char* grav_p = password; while (*grav_p > 31 && *grav_p != 127) grav_p++; !*grav_p; }) %} as bool) { return password; }
+            let out = new StringBuilder();
+            for (c in Utf8.codePoints(password)) {
+                if (c == 0xad || c == 0x34f || c == 0x1806 || (c >= 0x180b && c <= 0x180d) || (c >= 0x200b && c <= 0x200d) || c == 0x2060 ||
+                    (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff) { continue; }
+                let space = c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000;
+                if (c < 32 || (c >= 127 && c < 160)) { throw new ValueError("the MongoDB password has a control character"); }
+                out.append(space ? " " : Utf8.fromCodePoint(c));
+            }
+            return Unicode.nfkc(out.toString());
+        }
+        // `name` out of "r=...,s=...,i=...", or "".
+        static fn part(message: string, name: string) -> string {
+            for (p in Str.split(message, ",")) { if (Str.startsWith(p, name + "=")) { return p[2..]; } }
+            return "";
+        }
+        // Signs `c` in. `keys` remembers derived keys for the client's next connections.
+        static fn signIn(c: MongoConnection, o: MongoOptions, mechanism: string, keys: HashMap<string, Bytes>, lock: Mutex) {
+            let sha256 = mechanism == "SCRAM-SHA-256";
+            let hash = sha256 ? "sha256" : "sha1";
+            let source = o.__authSource();
+            let nonce = Base64.encodeBytes(Crypto.randomBytes(24));
+            let first = "n=" + Str.replace(Str.replace(o.user, "=", "=3D"), ",", "=2C") + ",r=" + nonce;
+            let r = c.command(source, bson("saslStart", 1, "mechanism", mechanism, "payload", Bytes.fromString("n,," + first),
+                                           "options", bson("skipEmptyExchange", true)), "saslStart");
+            let theirs = r.getBytes("payload").toString();
+            let both = MongoScram.part(theirs, "r");
+            let salt64 = MongoScram.part(theirs, "s");
+            let rounds = Format.toIntOr(MongoScram.part(theirs, "i"), 0);
+            if (Str.startsWith(theirs, "m=") || !Str.startsWith(both, nonce) || both == nonce || !Base64.isValid(salt64) || salt64 == "") {
+                throw MongoScram.bad("its first message is not a good one");
+            }
+            // (few rounds make a stolen exchange easy to guess from; very many would keep this side busy for hours)
+            if (rounds < 4096 || rounds > 10000000) { throw MongoScram.bad("it asks for ${rounds} rounds"); }
+            let known = mechanism + " " + salt64 + " ${rounds}";
+            lock.lock();
+            let salted = keys.getOr(known, null);
+            lock.unlock();
+            if (salted == null) {
+                let secret = sha256 ? MongoScram.prepare(o.password) : Hash.md5(o.user + ":mongo:" + o.password);
+                salted = MongoScram.derive(hash, secret, Base64.decodeBytes(salt64), rounds);
+                lock.lock();
+                keys.put(known, salted);
+                lock.unlock();
+            }
+            let last = "c=biws,r=" + both;
+            let all = Bytes.fromString(first + "," + theirs + "," + last);
+            let clientKey = Crypto.hmac(hash, salted, Bytes.fromString("Client Key"));
+            let sign = Crypto.hmac(hash, Crypto.digest(hash, clientKey), all);
+            for (i in 0..sign.size()) { sign[i] = sign[i] ^ clientKey[i]; }
+            let id = r.get("conversationId");
+            r = c.command(source, bson("saslContinue", 1, "conversationId", id, "payload", Bytes.fromString(last + ",p=" + Base64.encodeBytes(sign))), "saslContinue");
+            let proof = MongoScram.part(r.getBytes("payload").toString(), "v");
+            let want = Crypto.hmac(hash, Crypto.hmac(hash, salted, Bytes.fromString("Server Key")), all);
+            if (!Base64.isValid(proof) || !Crypto.equals(Base64.decodeBytes(proof), want)) { throw MongoScram.bad("it does not know the password itself"); }
+            if (!r.getBool("done")) {
+                r = c.command(source, bson("saslContinue", 1, "conversationId", id, "payload", new Bytes()), "saslContinue");
+                if (!r.getBool("done")) { throw MongoScram.bad("it does not finish"); }
+            }
+        }
+        private static fn bad(why: string) -> MongoError { return new MongoError("signing in to the server failed: " + why, 18, "AuthenticationFailed", "saslContinue"); }
+    }
+
+    // One connection to a server. The client makes and lends them; programs use MongoClient.
+    class MongoConnection {
+        private s: TcpStream
+        private out: Bytes = new Bytes()          // the message being written (kept for the next)
+        private lastId: int = 0
+        private limit: int                        // the longest message to accept
+        // Where it is connected.
+        public address: string
+        // What the server said about itself.
+        public hello: BsonDocument = null
+        public maxDocument: int = 16777216
+        public maxMessage: int = 48000000
+        public maxBatch: int = 100000
+        public direct: bool
+        public mongos: bool = false
+        public member: bool = false
+        // What `hello` says of the server's place in a set, how long it took to say, and whether the server
+        // has sessions, and retryable writes.
+        public info: MongoHello = null
+        public helloMs: float = 0.0
+        public sessions: bool = false
+        public retryable: bool = false
+        private legacy: bool = false
+        private squeeze: int = 0                  // the compressor agreed on (0: none)
+        private level: int
+        private bound: bool = false               // to a Context, for now
+        // Its place in its server's pool.
+        public slots: Semaphore = null
+        public generation: int = 0
+        private open: bool = true
+        public lastUsedMs: long = 0
+
+        constructor(s: TcpStream, address: string, o: MongoOptions) {
+            self.s = s;
+            self.address = address;
+            self.limit = o.maxMessageBytes;
+            self.level = o.zlibLevel;
+            self.direct = o.directConnection;
+            self.lastUsedMs = Time.monotonicMs();
+        }
+        // Connects to `h` and signs in (with `keys`; without, only the server's state can be asked for):
+        // MongoError when that fails. No later than `ctx` ends.
+        static fn connect(h: MongoHost, o: MongoOptions, tls: TlsContext, keys: HashMap<string, Bytes>, lock: Mutex, ctx: Context = null) -> MongoConnection {
+            let where = h.toString();
+            let ms = o.connectTimeoutMs;
+            if (ctx != null) {
+                let left = ctx.remainingMs();
+                if (left >= 0 && (ms == 0 || left < ms)) { ms = left < 1 ? 1 : left as int; }
+            }
+            let c: MongoConnection = null;
+            try {
+                let s = h.isSocket() ? UnixSocket.connect(h.host) : TcpStream.connect(h.host, h.port, ms > 0 ? ms : -1);
+                s.setTimeoutMs(ms);
+                if (!h.isSocket()) { s.setNoDelay(true); }
+                c = new MongoConnection(s, where, o);
+                if (ctx != null) { c.bind(ctx); }
+                if (o.tls) { Tls.startClient(s, h.host, tls); }
+                c.greet(o, keys, lock);
+                if (ctx != null) { c.unbind(); }
+                s.setTimeoutMs(keys == null ? o.connectTimeoutMs : o.socketTimeoutMs);
+                return c;
+            } catch (e: Exception) {
+                if (c != null) { c.close(); }
+                if (e is MongoError || e is ValueError) { throw e; }
+                let late = e is TimeoutError;
+                throw new MongoError("cannot connect to MongoDB at " + where + ": " + e.message(), late ? 89 : 6, late ? "NetworkTimeout" : "HostUnreachable", "hello");
+            }
+            return null;
+        }
+        // The handshake: who both sides are, the server's limits, and signing in.
+        private fn greet(o: MongoOptions, keys: HashMap<string, Bytes>, lock: Mutex) {
+            let me = bson("driver", bson("name", "grav-db", "version", "0"), "os", bson("type", OS.platform()));
+            if (o.appName != "") { me.set("application", bson("name", o.appName)); }
+            let h = bson("hello", 1, "client", me);
+            if (!o.compressors.isEmpty()) { h.set("compression", o.compressors.filter(fn(c: string) => MongoCompressor.has(c))); }
+            if (o.user != "" && o.authMechanism == "" && keys != null) { h.set("saslSupportedMechs", o.__authSource() + "." + o.user); }
+            let r: BsonDocument = null;
+            let from = Time.monotonicNs();
+            try { r = self.command("admin", h, "hello"); } catch (e: MongoError) {
+                if (e.code != 59 || e.response == null) { throw e; }        // (servers before 4.4 may not know hello by that name)
+                let old = bson("isMaster", 1);
+                for ((k, v) in h) { if (k != "hello") { old.set(k, v); } }
+                self.legacy = true;
+                r = self.command("admin", old, "isMaster");
+            }
+            self.helloMs = (Time.monotonicNs() - from) as float / 1e6;
+            self.hello = r.copy();
+            if (r.getInt("maxWireVersion") < 6) { throw new MongoError("the server at " + self.address + " is older than MongoDB 3.6", 188, "IncompatibleServerVersion", "hello"); }
+            self.maxDocument = self.bound(r, "maxBsonObjectSize", 16777216, 1000000000);
+            self.maxMessage = self.bound(r, "maxMessageSizeBytes", 48000000, 2000000000);
+            self.maxBatch = self.bound(r, "maxWriteBatchSize", 100000, 10000000);
+            self.mongos = r.getString("msg") == "isdbgrid";
+            self.member = r.has("setName");
+            self.info = self.read(r);
+            self.sessions = self.info.sessionMinutes > 0;
+            self.retryable = self.sessions && (self.member || self.mongos);
+            if (o.replicaSet != "" && r.getString("setName") != o.replicaSet) {
+                throw new MongoError("the server at " + self.address + " is not in the replica set '" + o.replicaSet + "'" + (self.member ? " but in '" + r.getString("setName") + "'" : ""), 93, "InvalidReplicaSetConfig", "hello");
+            }
+            if (!o.compressors.isEmpty()) { self.squeeze = MongoCompressor.choose(o.compressors, r.get("compression")); }
+            if (keys == null) { return; }
+            let mechanism = o.authMechanism;
+            if (MongoAuth.outside(mechanism)) { MongoAuth.signIn(self, o, mechanism, keys, lock); return; }
+            if (o.user == "") { return; }
+            if (mechanism == "") {
+                mechanism = "SCRAM-SHA-1";
+                let has = r.get("saslSupportedMechs");
+                if (has is Array<any>) { for (m in has as Array<any>) { if (m is string && m as string == "SCRAM-SHA-256") { mechanism = "SCRAM-SHA-256"; } } }
+            }
+            MongoScram.signIn(self, o, mechanism, keys, lock);
+        }
+        private fn bound(r: BsonDocument, name: string, usual: long, most: long) -> int {
+            let v = r.get(name);
+            if (v == null) { return usual as int; }
+            let n = v is long ? v as long : v is float ? (v as float) as long : 0;
+            if (n < 1) { throw self.broken("its " + name + " is ${v}", "hello"); }
+            return (n > most ? most : n) as int;
+        }
+
+        private fn read(r: BsonDocument) -> MongoHello { try { return new MongoHello(r); } catch (e: ValueError) { throw self.broken(e.message(), "hello"); } return null; }
+        // Asks how the server is now.
+        fn ask() -> MongoHello {
+            let from = Time.monotonicNs();
+            let r = self.command("admin", self.legacy ? bson("isMaster", 1) : bson("hello", 1), "hello");
+            self.helloMs = (Time.monotonicNs() - from) as float / 1e6;
+            self.info = self.read(r);
+            return self.info;
+        }
+        // Between these, reading and writing end when `ctx` does (and the connection with them).
+        fn bind(ctx: Context) { self.s.setContext(ctx); self.bound = true; }
+        fn unbind() { if (self.bound) { self.bound = false; if (self.open) { self.s.clearContext(); } } }
+        // Answers are waited for `ms` from now on.
+        fn hurry(ms: int) { self.s.setTimeoutMs(ms); }
+
+        fn isOpen() -> bool { return self.open; }
+        fn close() { if (self.open) { self.open = false; self.s.close(); } }
+        // Whether the server has neither closed it nor said anything unasked.
+        fn usable() -> bool {
+            if (self.open && !self.s.isIdle()) { self.close(); }
+            return self.open;
+        }
+        // Adds the read preference to a read command, as this kind of server needs it.
+        fn prefer(body: BsonDocument, p: ReadPreference) {
+            if (!self.mongos && !self.member) { return; }
+            if (p != null && p.mode != "primary") { body.__append("$readPreference", p.toDocument()); }
+            else if (self.direct && self.member) { body.__append("$readPreference", bson("mode", "primaryPreferred")); }
+        }
+        // Runs `body` on database `db`; its answer, or the MongoError it holds.
+        fn command(db: string, body: BsonDocument, name: string) -> BsonDocument {
+            self.start(db, body, 0);
+            return self.finish(name, true);
+        }
+
+        // Runs the command of `k`, with its documents.
+        fn send(k: MongoCall) -> BsonDocument {
+            self.start(k.db, k.body, k.quiet ? 2 : 0);
+            if (k.docs != null) { self.sequence(k.argument, k.docs, k.from, k.to, k.ids); }
+            return self.finish(k.name, !k.quiet);
+        }
+
+        // ── a message out ────────────────────────────────────────────────────────
+        // Starts one with the command `body` (`$db` is added to it). flags 2: no answer wanted.
+        fn start(db: string, body: BsonDocument, flags: int) {
+            if (!self.open) { throw new StateError("the connection to " + self.address + " is closed"); }
+            body.set("$db", db);
+            self.lastId = self.lastId == 2147483647 ? 1 : self.lastId + 1;
+            let b = self.out;
+            b.clear();
+            b.reserve(body.__size() + 64);
+            b.appendUintLE(0, 4).appendUintLE(self.lastId, 4).appendUintLE(0, 4).appendUintLE(2013, 4).appendUintLE(flags, 4).appendByte(0);
+            b.appendRaw(body.__data(), body.__size());
+        }
+        // Adds docs[from..to) as the command's argument `name`, apart from it (a document sequence).
+        // One with an id in `ids` gets it as its `_id`, before its own fields.
+        fn sequence(name: string, docs: Array<BsonDocument>, from: int, to: int, ids: Array<ObjectId>) {
+            let b = self.out;
+            let size = 4 + (name.length + 1) as long;
+            for (i in from..to) { size += docs[i].__size() + (ids != null && ids[i] != null ? 17 : 0); }
+            b.reserve((b.size() + 1 + size) as int);
+            b.appendByte(1).appendUintLE(size, 4).appendString(name).appendByte(0);
+            for (i in from..to) {
+                let d = docs[i];
+                let p = d.__data();
+                let n = d.__size();
+                let id: ObjectId = ids == null ? null : ids[i];
+                if (id == null) { b.appendRaw(p, n); continue; }
+                let hex = id.toBytes();
+                let q = hex.rawData();
+                b.appendUintLE(n + 17, 4).appendByte(7).appendString("_id").appendByte(0);
+                b.appendRaw(q, 12);
+                b.appendRaw(%{ (grav_u8*)p + 4 %} as byte*, n - 4);
+            }
+        }
+        // Sends it, in one write; the answer when one is wanted, else null. A MongoError when
+        // the connection fails (which closes it) or when the answer is an error.
+        fn finish(name: string, answered: bool) -> BsonDocument {
+            let b = self.out;
+            let p = b.rawData();
+            let n = b.size();
+            %{ grav_bson_w32(p, (uint32_t)n); %};
+            let r: BsonDocument = null;
+            try {
+                if (self.squeeze != 0 && MongoCompressor.may(name)) {
+                    let z = MongoCompressor.pack(self.squeeze, self.level, b);
+                    let q = z.rawData();
+                    let zn = z.size();
+                    %{ grav_bson_w32(q, (uint32_t)zn); %};
+                    self.s.writeBytes(z);
+                } else { self.s.writeBytes(b); }
+                if (n > 1048576) { self.out = new Bytes(); }                // (a big one's memory is not kept)
+                if (answered) { r = self.receive(name); }
+            } catch (e: Exception) {
+                self.close();
+                if (e is MongoError) { throw e; }
+                let late = e is TimeoutError;
+                throw new MongoError("the connection to MongoDB at " + self.address + " failed: " + e.message(), late ? 89 : 9001, late ? "NetworkTimeout" : "SocketException", name);
+            }
+            self.lastUsedMs = Time.monotonicMs();
+            if (r == null) { return null; }
+            let ok = r.get("ok");
+            if (!((ok is float && ok as float == 1.0) || (ok is long && ok as long == 1 as long) || (ok is bool && ok as bool))) { throw MongoError.__of(r, name); }
+            return r;
+        }
+
+        // ── a message in ─────────────────────────────────────────────────────────
+        private fn broken(why: string, name: string) -> MongoError {
+            return new MongoError("the server at " + self.address + " does not speak MongoDB's protocol as it should: " + why, 17, "ProtocolError", name);
+        }
+        // The answer to the message just sent, all of it checked. What it claims to be long takes no
+        // memory before it has come.
+        private fn receive(name: string) -> BsonDocument {
+            let b = self.s.readBytes(self.limit);
+            while (b.size() < 16) { self.more(b, 16 - b.size()); }
+            let p = b.rawData();
+            let len = %{ (int32_t)grav_bson_r32(p) %} as int;
+            if (len < 26 || len > self.limit) { throw self.broken("a message of ${len} bytes (26 to ${self.limit} are good)", name); }
+            let to = %{ (int32_t)grav_bson_r32(p + 8) %} as int;
+            if (to != self.lastId) { throw self.broken("an answer to message ${to}, not to ${self.lastId}", name); }
+            let op = %{ (int32_t)grav_bson_r32(p + 12) %} as int;
+            if (op != 2013 && (op != 2012 || self.squeeze == 0)) { throw self.broken("a message of kind ${op}, not OP_MSG", name); }
+            while (b.size() < len) { self.more(b, len - b.size()); }
+            if (b.size() > len) { throw self.broken("bytes after the answer", name); }
+            if (op == 2012) {
+                try { b = MongoCompressor.unpack(b, self.limit); } catch (e: ValueError) { throw self.broken(e.message(), name); }
+                len = b.size();
+            }
+            p = b.rawData();
+            let flags = %{ (int32_t)grav_bson_r32(p + 16) %} as int;
+            if ((flags & 65534) != 0) { throw self.broken("flags ${flags & 65535}", name); }
+            let end = len;
+            if ((flags & 1) != 0) {
+                end -= 4;
+                if (%{ grav_mongo_crc(p, end) != grav_bson_r32(p + end) %} as bool) { throw self.broken("a wrong checksum", name); }
+            }
+            if (b[20] != 0) { throw self.broken("a section of kind ${b[20]}", name); }
+            try { return BsonDocument.__view(b, 21, end); } catch (e: ValueError) { throw self.broken(e.message(), name); }
+            return null;
+        }
+        private fn more(b: Bytes, want: int) {
+            let chunk = self.s.readBytes(want);
+            if (chunk.isEmpty()) { throw new NetError("the server closed it" + (b.isEmpty() ? "" : " in the middle of an answer")); }
+            b.append(chunk);
+        }
+    }
+
+    // A cursor left open on the server, to be closed there.
+    class MongoOrphan {
+        public db: string
+        public collection: string
+        public id: long
+        public address: string
+        public session: BsonDocument              // its session's id, or null
+        constructor(db: string, collection: string, id: long, address: string, session: BsonDocument) {
+            self.db = db;
+            self.collection = collection;
+            self.id = id;
+            self.address = address;
+            self.session = session;
+        }
+    }
+
+    // One command for the client to run: what it is, and what may be done about it. (`body` is changed.)
+    class MongoCall {
+        public db: string
+        public body: BsonDocument
+        public name: string
+        // Whom to ask (null: the primary).
+        public prefer: ReadPreference
+        // Documents that go along, apart from the command: docs[from..to) as its argument `argument`, with these new `_id`s.
+        public argument: string = ""
+        public docs: Array<BsonDocument> = null
+        public from: int = 0
+        public to: int = 0
+        public ids: Array<ObjectId> = null
+        // The server that must have it ("": any that will do).
+        public address: string = ""
+        public session: MongoSession = null
+        public ctx: Context = null
+        // Whether it writes; whether it may be sent a second time after a failure; whether it takes a read
+        // concern; whether no answer is wanted; whether it is the end of a transaction, or the rest of a cursor.
+        public write: bool = false
+        public retry: bool = false
+        public concern: bool = false
+        public quiet: bool = false
+        public ending: bool = false
+        public more: bool = false
+        // While it runs: its number as a retryable write, and the session that is in when it has none; the maxTimeMS it came with, whether that is now the
+        // context's, whether fields were added to `body`, and its span.
+        public number: long = 0
+        public own: MongoServerSession = null
+        public most: long = 0
+        public timed: bool = false
+        public dressed: bool = false
+        public span: Span = null
+        // The server that answered.
+        public answered: string = ""
+        constructor(db: string, body: BsonDocument, name: string, prefer: ReadPreference) { self.db = db; self.body = body; self.name = name; self.prefer = prefer; }
+    }
+
+    // A MongoDB server, or the members of a replica set, and the connections to them. Threads may
+    // share one client: each command borrows a connection, opening one when none is free (at most
+    // maxPoolSize to a server; then it waits). One that the server has closed meanwhile is
+    // replaced. A replica set is followed: writes go to whichever member is the primary, and reads
+    // to one that the read preference allows.
+    class MongoClient {
+        // What it was opened with.
+        public options: MongoOptions
+        private tls: TlsContext = null
+        private keys: HashMap<string, Bytes> = new HashMap<string, Bytes>()
+        private lock: Mutex = new Mutex()
+        private keyLock: Mutex = new Mutex()
+        private made: AtomicInt = new AtomicInt(0)
+        private shut: AtomicInt = new AtomicInt(0)
+        // (all of these under `lock`)
+        private servers: MongoServers
+        private host: int = 0                     // the server in use, of those that are not a set
+        private turn: long = 0
+        private lookMs: long = 0                  // when to ask the members again how they are
+        private news: Context = Context.withCancel()   // cancelled, and replaced, when more is known of the servers
+        private free: Array<MongoServerSession> = new Array<MongoServerSession>()
+        private sessionMinutes: int = 0
+        private clock: BsonDocument = null        // the latest $clusterTime heard of
+        private clockAt: BsonTimestamp = null
+        private maxDocument: int = 16777216
+        private maxMessage: int = 48000000
+        private maxBatch: int = 100000
+
+        private constructor(o: MongoOptions) {
+            if (o.srvHost != "" && o.hosts.isEmpty()) { o.resolve(); }
+            if (o.hosts.isEmpty()) { o.hosts.push(new MongoHost("localhost")); }
+            MongoAuth.check(o);
+            if (o.maxPoolSize < 1) { throw new ValueError("a client needs at least one connection"); }
+            if (o.tls) {
+                if (o.tlsContext != null) { self.tls = o.tlsContext; }
+                else {
+                    self.tls = o.tlsInsecure ? TlsContext.insecureClient() : TlsContext.client();
+                    if (o.tlsCAFile != "" && !o.tlsInsecure) { self.tls.trustFile(o.tlsCAFile); }
+                    if (o.tlsCertificateKeyFile != "") { MongoAuth.showCertificate(self.tls, o.tlsCertificateKeyFile, o.tlsCertificateKeyFilePassword); }
+                }
+            }
+            self.options = o;
+            self.servers = new MongoServers(o.hosts, o.maxPoolSize);
+        }
+        // Connects as the URI says (see MongoOptions.parse), to the first of its servers that answers. When
+        // that is a member of a replica set, the others are found through it.
+        static fn open(uri: string) -> MongoClient { return MongoClient.connect(MongoOptions.parse(uri)); }
+        // Connects with `options`.
+        static fn connect(options: MongoOptions) -> MongoClient {
+            let c = new MongoClient(options);
+            c.release(c.acquire(null, "", null, true));
+            return c;
+        }
+
+        // The database called `name` (without one, the URI's, or "test").
+        fn database(name: string = "") -> MongoDatabase {
+            let o = self.options;
+            return new MongoDatabase(self, name != "" ? name : o.database != "" ? o.database : "test", new MongoConcerns(o.writeConcern, o.readPreference, o.readConcern));
+        }
+        // The databases: {name, sizeOnDisk, empty} each.
+        fn listDatabases(session: MongoSession = null) -> Array<BsonDocument> { return MongoDatabase.__documents(self.admin(bson("listDatabases", 1), null, session), "databases"); }
+        fn databaseNames(session: MongoSession = null) -> Array<string> {
+            return MongoDatabase.__documents(self.admin(bson("listDatabases", 1, "nameOnly", true), null, session), "databases").mapTo(fn(d: BsonDocument) => d.getString("name"));
+        }
+        private fn admin(body: BsonDocument, p: ReadPreference, session: MongoSession) -> BsonDocument {
+            let k = new MongoCall("admin", body, body.__keyAt(4), p);
+            k.session = session;
+            k.retry = true;
+            return self.__exec(k);
+        }
+        // The changes to all the databases, as they are made (see MongoCollection.watch).
+        fn watch(pipeline: Array<BsonDocument> = null, options: BsonDocument = null, batchSize: int = 0, maxAwaitMs: int = 0, session: MongoSession = null) -> MongoChangeStream {
+            let all = (options == null ? new BsonDocument() : options.copy()).set("allChangesForCluster", true);
+            let o = self.options;
+            return new MongoChangeStream(self, "admin", 1, pipeline, all, new MongoConcerns(o.writeConcern, o.readPreference, o.readConcern), session, batchSize, maxAwaitMs);
+        }
+        // Whether the server answers (of a replica set, the primary, or else a secondary).
+        fn ping() -> bool { try { self.__exec(new MongoCall("admin", bson("ping", 1), "ping", new ReadPreference("primaryPreferred"))); return true; } catch (e: MongoError) { return false; } }
+        // The server's version ("8.0.4").
+        fn serverVersion() -> string { return self.admin(bson("buildInfo", 1), new ReadPreference("primaryPreferred"), null).getString("version"); }
+        // The servers it knows now, and what each is: "primary", "secondary", "standalone", "mongos", "other"
+        // (an arbiter, or one that is starting) or "unknown" (it does not answer, or was not asked yet).
+        fn servers() -> HashMap<string, string> {
+            let out = new HashMap<string, string>();
+            self.lock.lock();
+            for (s in self.servers.all) { out.put(s.address, MongoServers.word(s.kind)); }
+            self.lock.unlock();
+            return out;
+        }
+
+        // ── sessions ─────────────────────────────────────────────────────────────
+        // Starts a session (see MongoSession): close it when done. `transactions` is how its transactions are, unless
+        // they say otherwise.
+        fn startSession(causalConsistency: bool = true, transactions: MongoTransactionOptions = null) -> MongoSession {
+            if (!self.isOpen()) { throw new StateError("the MongoDB client is closed"); }
+            return new MongoSession(self, self.borrow(), causalConsistency, transactions);
+        }
+        // A server session: one that is done with and that the server has not forgotten, or a new one.
+        private fn borrow() -> MongoServerSession {
+            let now = Time.monotonicMs();
+            self.lock.lock();
+            let least = now - 60000 * ((self.sessionMinutes == 0 ? 30 : self.sessionMinutes) - 1);
+            let s: MongoServerSession = null;
+            while (s == null && !self.free.isEmpty()) {
+                s = self.free.pop();
+                if (s.usedMs < least) { s = null; }
+            }
+            self.lock.unlock();
+            return s == null ? new MongoServerSession() : s;
+        }
+        fn __giveBack(s: MongoServerSession) {
+            if (s.dirty || s.usedMs == 0) { return; }                       // (0: the server never heard of it)
+            self.lock.lock();
+            if (self.isOpen()) { self.free.push(s); }
+            self.lock.unlock();
+        }
+        // Whether `a` is after `b`.
+        static fn __later(a: BsonTimestamp, b: BsonTimestamp) -> bool { return a.seconds > b.seconds || (a.seconds == b.seconds && a.increment > b.increment); }
+
+        // ── running a command ────────────────────────────────────────────────────
+        // Runs `k`; the server's answer (null when none is wanted). A failure that is worth it is met with one
+        // more try. Inside a span of Tracer.global() it is a client span named by the command and its collection.
+        fn __exec(k: MongoCall) -> BsonDocument {
+            let tr = Tracer.global();
+            if (tr.isEnabled() && tr.currentSpan() != null) { return self.traced(tr, k); }
+            return self.run(k);
+        }
+        private fn traced(tr: Tracer, k: MongoCall) -> BsonDocument {
+            let on: any = k.more ? k.body.get("collection") : k.body.__valueAt(4);
+            let named = on is string;
+            let span = tr.start(named ? k.name + " " + (on as string) : k.name, "client")
+                .setAttribute("db.system.name", "mongodb").setAttribute("db.operation.name", k.name).setAttribute("db.namespace", k.db);
+            if (named) { span.setAttribute("db.collection.name", on as string); }
+            if (k.to - k.from > 1) { span.setAttribute("db.operation.batch.size", k.to - k.from); }
+            k.span = span;
+            try {
+                let r = self.run(k);
+                let c = r == null ? null : r.__inner("cursor", 3);
+                let b = c == null ? null : c.__inner(k.more ? "nextBatch" : "firstBatch", 4);
+                if (b != null) { span.setAttribute("db.response.returned_rows", b.size()); }
+                let e = r == null || !(r.has("writeErrors") || r.has("writeConcernError")) ? null : MongoCollection.__gather(r, k.name, 0, null);
+                if (e != null) { span.setAttribute("db.response.status_code", e.code).recordError(e); }
+                span.end();
+                return r;
+            } catch (e: Exception) {
+                if (e is DbError) { span.setAttribute("db.response.status_code", (e as DbError).code); }
+                span.recordError(e);
+                span.end();
+                throw e;
+            }
+            return null;
+        }
+        private fn run(k: MongoCall) -> BsonDocument {
+            let s = k.session;
+            if (s != null) {
+                s.__check(self);
+                if (k.quiet) { throw new ValueError("a write concern of w: 0 does not go with a session"); }
+                if (k.ctx == null) { k.ctx = s.__context(); }
+            }
+            let o = self.options;
+            let within = s != null && !k.ending && s.inTransaction();
+            if (within) { k.retry = false; k.prefer = null; }
+            else if (k.quiet || !(k.write ? o.retryWrites || k.ending : o.retryReads)) { k.retry = false; }
+            let ctx = k.ctx;
+            let first: MongoError = null;
+            while (true) {
+                let c: MongoConnection = null;
+                try {
+                    if (ctx != null) { ctx.check(); }
+                    c = self.acquire(k.prefer, k.address == "" && (within || k.ending) ? s.__pin() : k.address, ctx, false);
+                    if (k.retry && k.write && !k.ending) {
+                        // (a number in a session, its own if need be, for the server to know a second try by)
+                        if (!c.retryable) { if (first != null) { throw first; } }
+                        else if (k.number == 0) {
+                            if (s == null && k.own == null) { k.own = self.borrow(); }
+                            let id = s != null ? s.__inner() : k.own;
+                            id.number += 1;
+                            k.number = id.number;
+                        }
+                    }
+                    if (k.span != null) { MongoClient.locate(k.span, c.address); }
+                    self.dress(c, k);
+                    if (ctx != null) { c.bind(ctx); }
+                    let r = c.send(k);
+                    if (ctx != null) { c.unbind(); }
+                    if (r != null && (c.member || c.mongos)) { self.heard(k, r); }
+                    // (the write was made, but the server went before the others had it)
+                    if (k.number > 0 && first == null && r.has("writeConcernError")) {
+                        let e = MongoClient.unsure(k, r);
+                        if (e != null) { throw e; }
+                    }
+                    k.answered = c.address;
+                    self.release(c);
+                    if (k.own != null) { self.done(k); }
+                    return r;
+                } catch (x: Exception) {
+                    let e = self.verdict(k, c, x, first, within);
+                    if (e != null) { if (k.own != null) { self.done(k); } throw e; }
+                    first = x as MongoError;
+                    if (k.span != null) { k.span.addEvent("retry"); }
+                }
+            }
+            return null;
+        }
+        private fn done(k: MongoCall) { self.__giveBack(k.own); k.own = null; k.number = 0; }
+        private static fn locate(span: Span, address: string) {
+            let at = Str.lastIndexOf(address, ":");
+            span.setAttribute("server.address", at < 0 ? address : address[..at]);
+            if (at >= 0) { span.setAttribute("server.port", Format.toIntOr(address[at + 1..], 0)); }
+        }
+        // What to make of `x`, which ended a try at `k` on `c` (null when there was no connection): the
+        // exception to throw, or null to try again. `first` is what ended the try before. Gives `c` back.
+        private fn verdict(k: MongoCall, c: MongoConnection, x: Exception, first: MongoError, within: bool) -> Exception {
+            let s = k.session;
+            let e: MongoError = x is MongoError ? x as MongoError : null;
+            let over: Exception = null;
+            if (k.ctx != null) { try { k.ctx.check(); } catch (o: Exception) { over = o; } }
+            if (c != null) {
+                c.unbind();
+                if (e != null && e.code == 391) { c.close(); }
+                if (e != null && e != first) {
+                    if (e.response == null) {
+                        if (k.own != null) { k.own.dirty = true; }
+                        if (s != null) { s.__inner().dirty = true; }
+                    } else if (c.member || c.mongos) { self.heard(k, e.response); }
+                    if (over == null) { self.blame(c, e); }
+                }
+                self.release(c);
+            }
+            if (over != null) { return over; }
+            if (e == null || e == first) { return x; }
+            if (e.code == 50 && k.timed) { return new TimeoutError("deadline exceeded"); }
+            // (the sign-in has expired, and the command did not run: once more, on a connection with a new one)
+            if (e.code == 391 && e.response != null && first == null) { MongoAuth.__forget(self.keys, self.keyLock); return null; }
+            let cut = e.response == null && (e.code == 6 || e.code == 89 || e.code == 9001);
+            if (within) {
+                if (cut || e.__unselected) { e.__label("TransientTransactionError"); }
+                if (e.hasLabel("TransientTransactionError")) { s.__unpin(); }
+                return e;
+            }
+            // (servers before 4.4 leave it to the driver to tell which are worth another try)
+            if (c != null && (k.number > 0 || k.ending) && (cut || (c.info.wire < 9 && e.__passing()))) { e.__label("RetryableWriteError"); }
+            if (first != null) { return c == null || e.hasLabel("NoWritesPerformed") ? first : e; }
+            if (!k.retry || c == null) { return e; }
+            if (!k.write) { return cut || (e.response != null && (e.__passing() || e.code == 134)) ? null : e; }
+            if (!e.hasLabel("RetryableWriteError")) { return e; }
+            if (k.ending) {
+                s.__unpin();
+                if (k.name == "commitTransaction") { MongoSession.__firmer(k.body); }
+            }
+            return null;
+        }
+        // The error to try again for in an answer that is ok but for its write concern, or null.
+        private static fn unsure(k: MongoCall, r: BsonDocument) -> MongoError {
+            let c = r.getDocument("writeConcernError");
+            if (c == null) { return null; }
+            let e = new MongoError("the write was made but not confirmed: " + c.getString("errmsg"), MongoError.codeOf(c), c.getString("codeName"), k.name);
+            e.response = r.copy();
+            e.writeConcernError = c;
+            return e.hasLabel("RetryableWriteError") ? e : null;
+        }
+        // Adds to the command of `k` what goes with every one: the read preference, the session, the deadline.
+        private fn dress(c: MongoConnection, k: MongoCall) {
+            let b = k.body;
+            let ctx = k.ctx;
+            let timed = ctx != null && !k.more && ctx.hasDeadline();
+            if (k.dressed) {
+                for (name in ["$readPreference", "lsid", "txnNumber", "autocommit", "$clusterTime", "recoveryToken"]) { b.remove(name); }
+                if (k.timed) { b.remove("maxTimeMS"); if (k.most > 0) { b.set("maxTimeMS", k.most); } k.timed = false; }
+            } else {
+                k.dressed = true;
+                if (timed) { k.most = b.getInt("maxTimeMS"); }
+            }
+            if (timed) {
+                let left = Math.max(ctx.remainingMs(), 1 as long);
+                if (k.most <= 0 || left < k.most) { b.set("maxTimeMS", left); k.timed = true; }
+            }
+            if (!k.write) { c.prefer(b, k.prefer); }
+            if (k.quiet || !(c.sessions || k.session != null)) { return; }
+            let s = k.session;
+            if (s != null) {
+                s.__inner().usedMs = Time.monotonicMs();
+                b.__append("lsid", s.__inner().id);
+                if (k.ending || s.inTransaction()) { s.__dress(b, k.ending, c.address, c.mongos); }
+                else {
+                    if (k.concern) { s.__after(b); }
+                    if (k.number > 0) { b.__append("txnNumber", new BsonLong(k.number)); }
+                }
+            } else if (k.own != null) {
+                k.own.usedMs = Time.monotonicMs();
+                b.__append("lsid", k.own.id);
+                b.__append("txnNumber", new BsonLong(k.number));
+            }
+            if (c.member || c.mongos) {
+                self.lock.lock();
+                let clock = self.clock;
+                self.lock.unlock();
+                if (clock != null) { b.__append("$clusterTime", clock); }
+            }
+        }
+        // Takes note of the times an answer tells.
+        private fn heard(k: MongoCall, r: BsonDocument) {
+            if (k.session != null) { k.session.__heard(r); }
+            let d = r.__inner("$clusterTime", 3);
+            let t = d == null ? null : d.get("clusterTime");
+            if (!(t is BsonTimestamp)) { return; }
+            let at = t as BsonTimestamp;
+            self.lock.lock();
+            let newer = self.clockAt == null || MongoClient.__later(at, self.clockAt);
+            self.lock.unlock();
+            if (!newer) { return; }
+            let mine = d.copy();                                            // (never changed after: threads share it)
+            self.lock.lock();
+            if (self.clockAt == null || MongoClient.__later(at, self.clockAt)) { self.clock = mine; self.clockAt = at; }
+            self.lock.unlock();
+        }
+        // The server's limits: of a document, a message and a batch.
+        fn __limits() -> Array<int> {
+            self.lock.lock();
+            let r: Array<int> = [self.maxDocument, self.maxMessage, self.maxBatch];
+            self.lock.unlock();
+            return r;
+        }
+
+        // ── the pool ─────────────────────────────────────────────────────────────
+        // Connections opened so far for commands, and those waiting to be lent.
+        fn opened() -> int { return self.made.get() as int; }
+        fn idleCount() -> int {
+            self.lock.lock();
+            let n = 0;
+            for (s in self.servers.all) { n += s.idle.size(); }
+            self.lock.unlock();
+            return n;
+        }
+        fn isOpen() -> bool { return self.shut.get() == 0; }
+        // Closes the idle connections, and the lent ones when they come back; the client is of no use then.
+        fn close() {
+            if (!self.isOpen()) { return; }
+            self.shut.set(1);
+            self.lock.lock();
+            let ids = self.free;
+            self.free = new Array<MongoServerSession>();
+            let p = self.servers.primary();
+            let c: MongoConnection = null;
+            for (s in self.servers.all) { if (c == null && !s.idle.isEmpty() && (p == null || s == p)) { c = s.idle.pop(); } }
+            for (s in self.servers.all) {
+                self.servers.clear(s);
+                s.orphans.clear();
+                if (s.monitor != null && !s.probing) { self.servers.trash.push(s.monitor); s.monitor = null; }
+            }
+            let news = self.news;
+            let all = self.trash();
+            self.lock.unlock();
+            news.cancel();
+            MongoClient.sweep(all);
+            if (c == null) { return; }
+            // (the server need not keep the sessions until they are old; not worth much waiting)
+            if (!ids.isEmpty() && c.usable()) {
+                try {
+                    c.hurry(1000);
+                    for (i in 0..ids.size() step 10000) { c.command("admin", bson("endSessions", ids.slice(i, Math.min(i + 10000, ids.size())).mapTo(fn(s: MongoServerSession) => s.id)), "endSessions"); }
+                } catch (e: Exception) { }      // (they run out there by themselves)
+            }
+            c.close();
+        }
+        // (under the lock) The connections to close with sweep() once it is let go; null for none.
+        private fn trash() -> Array<MongoConnection> {
+            let all = self.servers.trash;
+            if (all.isEmpty()) { return null; }
+            self.servers.trash = new Array<MongoConnection>();
+            return all;
+        }
+        private static fn sweep(all: Array<MongoConnection>) { if (all != null) { for (c in all) { c.close(); } } }
+        // Lends a connection to `body`.
+        fn __with(body: fn(MongoConnection)) {
+            let c = self.acquire(null, "", null, false);
+            try { body(c); } finally { self.release(c); }
+        }
+        // A connection to a server that will do for `p` (null: for a write), or to the one at `address`; `any` is for
+        // the first of all, to whichever server answers.
+        private fn acquire(p: ReadPreference, address: string, ctx: Context, any: bool) -> MongoConnection {
+            let o = self.options;
+            if (p != null && p.maxStalenessSeconds > 0 && (p.maxStalenessSeconds < 90 || p.maxStalenessSeconds * 1000 < o.heartbeatMs + 10000)) {
+                throw new ValueError("maxStalenessSeconds is 90 or more (and 10 s more than the heartbeat), not ${p.maxStalenessSeconds}");
+            }
+            let until = 0 as long;
+            let tried = 0;
+            let start = 0;
+            let why: MongoError = null;
+            let all = "";
+            while (true) {
+                if (!self.isOpen()) { throw new StateError("the MongoDB client is closed"); }
+                if (ctx != null) { ctx.check(); }
+                self.lock.lock();
+                let known = self.servers;
+                let set = known.following;
+                let now = set ? Time.monotonicMs() : 0;
+                let s: MongoServer = null;
+                if (address != "") { s = known.find(address); }
+                else if (set) { self.turn += 1; s = known.pick(p, self.turn, o.heartbeatMs, o.localThresholdMs); }
+                else { if (tried == 0) { start = self.host; } s = known.all[(start + tried) % known.all.size()]; }
+                // (mostly a place is free, and a connection waits)
+                let placed = s != null && s.slots.tryAcquire();
+                let ready = placed && !s.idle.isEmpty() ? s.idle.pop() : null;
+                let news = s == null ? self.news : null;
+                let due = set && now >= self.lookMs;
+                self.lock.unlock();
+                if (due) { self.look(false); }
+                if (ready != null && ready.usable()) { return ready; }
+                if (s == null) {
+                    if (address != "") { throw new MongoError("the server " + address + " is gone from the replica set", 43, "CursorNotFound", ""); }
+                    if (until == 0) { until = now + o.serverSelectionTimeoutMs; }
+                    if (now >= until) { throw self.nobody(p, why); }
+                    self.look(true);
+                    let ms = Math.min(until - now, 100 as long);
+                    if (ctx != null && ctx.hasDeadline()) { ms = Math.min(ms, ctx.remainingMs()); }
+                    news.waitFor(ms);
+                    continue;
+                }
+                if (!placed) { self.slot(s, ctx); }
+                let c: MongoConnection = null;
+                try { c = self.take(s, ctx); } catch (x: Exception) {
+                    s.slots.release();
+                    if (!(x is MongoError)) { throw x; }
+                    let e = x as MongoError;
+                    if (ctx != null && ctx.isCancelled()) { throw e; }
+                    if (e.code == 18) { throw e; }                          // (the password is as wrong at the next one)
+                    let lost = e.response == null || MongoError.__moved(e.code);
+                    if (lost) { self.lostAt(s, e.message()); }
+                    if (address != "") { throw e; }
+                    if (set) {
+                        if (!lost) { throw e; }
+                        why = e;
+                        if (until == 0) { until = now + o.serverSelectionTimeoutMs; }
+                        if (Time.monotonicMs() >= until) { throw self.nobody(p, why); }
+                        continue;
+                    }
+                    if (why == null) { why = e; }
+                    all += (all == "" ? "" : "; ") + e.message();
+                    tried += 1;
+                    if (tried < o.hosts.size()) { continue; }
+                    throw o.hosts.size() == 1 ? why : new MongoError(all, why.code, why.codeName, why.sql);
+                }
+                if (any || address != "" || c.lastUsedMs != 0 || self.suits(c, p)) { return c; }
+                self.release(c);                                            // (it turned out to be something else)
+            }
+            return null;
+        }
+        private fn nobody(p: ReadPreference, why: MongoError) -> MongoError {
+            self.lock.lock();
+            let known = self.servers.toString();
+            let some = false;
+            for (s in self.servers.all) { if (s.kind != MongoServerKind.Unknown) { some = true; } }
+            self.lock.unlock();
+            let e = new MongoError("no server for " + (p == null || p.mode == "primary" ? "writing (the primary)" : "reading (" + p.mode + ")") + " in ${self.options.serverSelectionTimeoutMs} ms: " + known +
+                                   (some ? "" : " (are the members' own names good from here? directConnection=true uses only the server named)"),
+                                   some || why == null ? 133 : why.code, some || why == null ? "FailedToSatisfyReadPreference" : why.codeName, "");
+            e.__unselected = true;
+            return e;
+        }
+        // Whether the server of the new connection `c` is of use for `p` still, now that it has said what it is.
+        private fn suits(c: MongoConnection, p: ReadPreference) -> bool {
+            c.lastUsedMs = Time.monotonicMs();
+            self.lock.lock();
+            let s = self.servers.following ? self.servers.find(c.address) : null;
+            let good = !self.servers.following || (s != null && (s.kind == MongoServerKind.Primary || (p != null && p.mode != "primary" && s.kind == MongoServerKind.Secondary)));
+            self.lock.unlock();
+            return good;
+        }
+        // Waits for one of the server's places to be free.
+        private fn slot(s: MongoServer, ctx: Context) {
+            let wait = self.options.waitQueueTimeoutMs;
+            if (wait <= 0) { if (ctx == null) { s.slots.acquire(); } else { s.slots.acquire(ctx); } return; }
+            try { s.slots.acquire(ctx == null ? Context.withTimeout(wait) : ctx.childWithTimeout(wait)); }
+            catch (e: TimeoutError) {
+                if (ctx != null) { ctx.check(); }
+                throw new MongoError("no connection became free in ${wait} ms: all ${self.options.maxPoolSize} are in use", 89, "NetworkTimeout", "");
+            }
+        }
+        // An idle connection to `s`, or a new one (whose lastUsedMs is 0).
+        private fn take(s: MongoServer, ctx: Context) -> MongoConnection {
+            let generation = 0;
+            while (true) {
+                self.lock.lock();
+                let x = s.idle.isEmpty() ? null : s.idle.pop();
+                generation = s.generation;
+                self.lock.unlock();
+                if (x == null) { break; }
+                if (x.usable()) { return x; }
+            }
+            let c = MongoConnection.connect(s.host, self.options, self.tls, self.keys, self.keyLock, ctx);
+            c.address = s.address;
+            c.slots = s.slots;
+            c.generation = generation;
+            c.lastUsedMs = 0;
+            self.made.increment();
+            self.lock.lock();
+            let known = self.servers;
+            self.maxDocument = c.maxDocument;
+            self.maxMessage = c.maxMessage;
+            self.maxBatch = c.maxBatch;
+            self.sessionMinutes = c.info.sessionMinutes;
+            let was = known.following;
+            if (!was) {
+                for (i, x in known.all) { if (x == s) { self.host = i; } }
+                if (c.member && !self.options.directConnection) { known.following = true; known.setName = c.info.setName; }
+            }
+            known.learn(s, c.info, c.helloMs, Time.monotonicMs());
+            let trash = self.trash();
+            let found = !was && known.following;
+            self.lock.unlock();
+            MongoClient.sweep(trash);
+            if (found) { self.look(false); }                                // (the other members)
+            return c;
+        }
+        private fn release(c: MongoConnection) {
+            while (c.isOpen()) {
+                self.lock.lock();
+                let s = self.servers.find(c.address);
+                let keep = s != null && c.generation == s.generation && self.isOpen();
+                // Closes the cursors dropped while no connection was free.
+                let o = keep && !s.orphans.isEmpty() ? s.orphans.pop() : null;
+                if (keep && o == null) { s.idle.push(c); }
+                self.lock.unlock();
+                if (!keep) { c.close(); }
+                if (o == null) { break; }
+                let body = bson("killCursors", o.collection, "cursors", bsonArray(new BsonLong(o.id)));
+                if (o.session != null) { body.set("lsid", o.session); }
+                try { c.command(o.db, body, "killCursors"); } catch (e: Exception) { }      // (it times out there by itself)
+            }
+            c.slots.release();
+        }
+        // Closes a cursor on the server: now if a connection is free, else with the next one that comes back.
+        fn __kill(o: MongoOrphan) {
+            if (!self.isOpen()) { return; }
+            self.lock.lock();
+            let s = self.servers.find(o.address);
+            if (s != null) { s.orphans.push(o); }
+            self.lock.unlock();
+            if (s == null || !s.slots.tryAcquire()) { return; }
+            self.lock.lock();
+            let c = s.idle.isEmpty() ? null : s.idle.pop();
+            self.lock.unlock();
+            if (c == null) { s.slots.release(); return; }
+            self.release(c);                                                // (which kills it)
+        }
+
+        // ── following the servers ────────────────────────────────────────────────
+        // What error `e` on connection `c` says about its server.
+        private fn blame(c: MongoConnection, e: MongoError) {
+            let cut = e.response == null && (e.code == 6 || e.code == 9001);        // (one that is only slow is not lost)
+            let moved = e.response != null && (MongoError.__moved(e.code) || (e.writeConcernError != null && MongoError.__moved(MongoError.codeOf(e.writeConcernError))));
+            if (!cut && !moved) { return; }
+            self.lock.lock();
+            let known = self.servers;
+            let s = known.find(c.address);
+            if (s != null && s.generation == c.generation) {
+                if (cut) { known.lost(s, e.message()); }
+                else {
+                    s.kind = MongoServerKind.Unknown;
+                    s.why = e.message();
+                    if (e.code == 11600 || e.code == 91) { known.clear(s); }        // (it is shutting down)
+                }
+            }
+            let set = known.following;
+            let trash = self.trash();
+            self.lock.unlock();
+            MongoClient.sweep(trash);
+            if (set) { self.look(true); }
+        }
+        private fn lostAt(s: MongoServer, why: string) {
+            self.lock.lock();
+            self.servers.lost(s, why);
+            let trash = self.trash();
+            self.lock.unlock();
+            MongoClient.sweep(trash);
+        }
+        // Has the members asked how they are, each by a thread of its own: `now`, because one is needed (but
+        // not one that was asked in the last 500 ms), or because it is time to.
+        private fn look(now: bool) {
+            let t = Time.monotonicMs();
+            let least = now ? 500 : self.options.heartbeatMs / 2;
+            let due = new Array<MongoServer>();
+            self.lock.lock();
+            self.lookMs = t + self.options.heartbeatMs;
+            for (s in self.servers.all) { if (!s.probing && t - s.askedMs >= least) { s.probing = true; s.askedMs = t; due.push(s); } }
+            self.lock.unlock();
+            for (s in due) { Thread.spawn(fn() { self.probe(s); }).detach(); }
+        }
+        private fn probe(s: MongoServer) {
+            self.lock.lock();
+            let c = s.monitor;
+            s.monitor = null;
+            self.lock.unlock();
+            let info: MongoHello = null;
+            let why = "";
+            try {
+                if (c != null && !c.usable()) { c = null; }
+                if (c == null) { c = MongoConnection.connect(s.host, self.options, self.tls, null, null); info = c.info; }
+                else { info = c.ask(); }
+            } catch (e: Exception) { why = e.message(); if (c != null) { c.close(); } c = null; }
+            let next = Context.withCancel();
+            self.lock.lock();
+            if (info != null) { self.servers.learn(s, info, c.helloMs, Time.monotonicMs()); } else if (!s.gone) { self.servers.lost(s, why); }
+            s.probing = false;
+            if (c != null) { if (s.gone || !self.isOpen()) { self.servers.trash.push(c); } else { s.monitor = c; } }
+            let trash = self.trash();
+            let news = self.news;
+            self.news = next;
+            self.lock.unlock();
+            news.cancel();
+            MongoClient.sweep(trash);
+        }
+    }
+
+    // How a collection's writes are acknowledged and its reads answered, and what bounds its operations.
+    class MongoConcerns {
+        public write: WriteConcern
+        public prefer: ReadPreference
+        public read: string
+        public ctx: Context
+        constructor(write: WriteConcern, prefer: ReadPreference, read: string, ctx: Context = null) { self.write = write; self.prefer = prefer; self.read = read; self.ctx = ctx; }
+        fn withWrite(w: WriteConcern) -> MongoConcerns { return new MongoConcerns(w, self.prefer, self.read, self.ctx); }
+        fn withPreference(p: ReadPreference) -> MongoConcerns { return new MongoConcerns(self.write, p, self.read, self.ctx); }
+        fn withRead(level: string) -> MongoConcerns { return new MongoConcerns(self.write, self.prefer, level, self.ctx); }
+        fn within(ctx: Context) -> MongoConcerns { return new MongoConcerns(self.write, self.prefer, self.read, ctx); }
+        // The command `body` as a write, or a read. (In a transaction these concerns are the transaction's, not
+        // each operation's.)
+        fn writing(db: string, body: BsonDocument, name: string, s: MongoSession, retry: bool = false) -> MongoCall {
+            let k = new MongoCall(db, body, name, null);
+            k.session = s;
+            k.ctx = self.ctx;
+            k.write = true;
+            k.retry = retry;
+            if (s != null && s.inTransaction()) { return k; }
+            let w = self.write.toDocument();
+            if (w != null && !body.has("writeConcern")) { body.set("writeConcern", w); }
+            return k;
+        }
+        fn reading(db: string, body: BsonDocument, name: string, s: MongoSession) -> MongoCall {
+            let k = new MongoCall(db, body, name, self.prefer);
+            k.session = s;
+            k.ctx = self.ctx;
+            k.retry = true;
+            k.concern = true;
+            if (self.read != "" && !(s != null && s.inTransaction()) && !body.has("readConcern")) { body.set("readConcern", bson("level", self.read)); }
+            return k;
+        }
+        // One that asks about collections or indexes, of the primary.
+        fn asking(db: string, body: BsonDocument, name: string, s: MongoSession) -> MongoCall {
+            let k = new MongoCall(db, body, name, null);
+            k.session = s;
+            k.ctx = self.ctx;
+            k.retry = true;
+            return k;
+        }
+    }
+
+    // A database of a client (making one asks the server nothing).
+    class MongoDatabase {
+        public client: MongoClient
+        public name: string
+        private concerns: MongoConcerns
+        constructor(client: MongoClient, name: string, concerns: MongoConcerns) { self.client = client; self.name = name; self.concerns = concerns; }
+
+        // The collection called `name`. (It comes to be with its first document.)
+        fn collection(name: string) -> MongoCollection {
+            if (name == "") { throw new ValueError("a collection needs a name"); }
+            return new MongoCollection(self.client, self.name, name, self.concerns);
+        }
+        private fn like(c: MongoConcerns) -> MongoDatabase { return new MongoDatabase(self.client, self.name, c); }
+        // This database with another write concern, read preference or read concern.
+        fn withWriteConcern(w: WriteConcern) -> MongoDatabase { return self.like(self.concerns.withWrite(w)); }
+        fn withReadPreference(p: ReadPreference) -> MongoDatabase { return self.like(self.concerns.withPreference(p)); }
+        fn withReadConcern(level: string) -> MongoDatabase { return self.like(self.concerns.withRead(level)); }
+        // This database with its operations, and its collections', bounded by `ctx` (see MongoCollection.within).
+        fn within(ctx: Context) -> MongoDatabase { return self.like(self.concerns.within(ctx)); }
+
+        // Runs any command as it is ({"collStats": "users"}: its name is the first field) and
+        // gives the server's answer; a MongoError when that is not ok, or reports a write error. It
+        // goes to the primary unless `readPreference` says otherwise (the database's own does not count here,
+        // since the driver cannot tell which commands write), and is sent once, whatever happens.
+        fn runCommand(command: BsonDocument, session: MongoSession = null, readPreference: ReadPreference = null) -> BsonDocument {
+            let name = command.isEmpty() ? "" : command.__keyAt(4);
+            if (name == "") { throw new ValueError("a command needs a name: its first field"); }
+            let k = new MongoCall(self.name, command.copy(), name, readPreference);
+            k.session = session;
+            k.ctx = self.concerns.ctx;
+            let r = self.client.__exec(k);
+            MongoCollection.__check(r, name);
+            return r.copy();
+        }
+        // The collections and views: {name, type, options, info} each.
+        fn listCollections(filter: BsonDocument = null, session: MongoSession = null) -> Array<BsonDocument> {
+            let body = bson("listCollections", 1, "cursor", new BsonDocument());
+            if (filter != null) { body.set("filter", filter); }
+            return MongoCursor.__start(self.client, self.concerns.asking(self.name, body, "listCollections", session), 0).toArray();
+        }
+        fn collectionNames(session: MongoSession = null) -> Array<string> { return self.listCollections(null, session).mapTo(fn(d: BsonDocument) => d.getString("name")); }
+        // Makes a collection with options (capped, validator, timeseries, ...).
+        fn createCollection(name: string, options: BsonDocument = null, session: MongoSession = null) -> MongoCollection {
+            let body = bson("create", name);
+            if (options != null) { body.setAll(options); }
+            MongoCollection.__check(self.client.__exec(self.concerns.writing(self.name, body, "create", session)), "create");
+            return self.collection(name);
+        }
+        // Runs an aggregation that starts from no collection ({"$currentOp": {}}).
+        fn aggregate(pipeline: Array<BsonDocument>, batchSize: int = 0, options: BsonDocument = null, session: MongoSession = null) -> MongoCursor {
+            return MongoCollection.__aggregate(self.client, self.name, 1, pipeline, batchSize, options, self.concerns, session);
+        }
+        // The changes to all of its collections, as they are made (see MongoCollection.watch).
+        fn watch(pipeline: Array<BsonDocument> = null, options: BsonDocument = null, batchSize: int = 0, maxAwaitMs: int = 0, session: MongoSession = null) -> MongoChangeStream {
+            return new MongoChangeStream(self.client, self.name, 1, pipeline, options, self.concerns, session, batchSize, maxAwaitMs);
+        }
+        // Drops the whole database.
+        fn drop(session: MongoSession = null) {
+            MongoCollection.__check(self.client.__exec(self.concerns.writing(self.name, bson("dropDatabase", 1), "dropDatabase", session)), "dropDatabase");
+        }
+        // The documents of an answer's array.
+        static fn __documents(r: BsonDocument, key: string) -> Array<BsonDocument> {
+            let out = new Array<BsonDocument>();
+            let all = r.getArray(key);
+            if (all != null) { for (x in all) { if (x is BsonDocument) { out.push(x as BsonDocument); } } }
+            return out;
+        }
+    }
+
+    // What an update did.
+    class MongoUpdateResult {
+        // Documents that matched the filter, and those it changed (-1 when the write was not acknowledged).
+        public matched: long = -1
+        public modified: long = -1
+        // The `_id` of the document an upsert inserted, else null.
+        public upsertedId: any = null
+        constructor() {}
+        fn toString() -> string { return "matched ${self.matched}, modified ${self.modified}" + (self.upsertedId == null ? "" : ", upserted ${self.upsertedId}"); }
+    }
+
+    // A collection of documents (making one asks the server nothing).
+    //
+    // A filter is a document as MongoDB's queries have it, null for every document. Arguments with
+    // defaults are best given by name: `find(filter, sort: bson("age", 1), limit: 5)`.
+    // `options` takes fields to add to the command as they are, for what has no argument
+    // here: bson("hint", "age_1", "collation", bson("locale", "sv")). `session` makes the
+    // operation a part of a session, and of its transaction when one is open (see MongoSession).
+    class MongoCollection {
+        public client: MongoClient
+        public databaseName: string
+        public name: string
+        private concerns: MongoConcerns
+        constructor(client: MongoClient, databaseName: string, name: string, concerns: MongoConcerns) {
+            self.client = client;
+            self.databaseName = databaseName;
+            self.name = name;
+            self.concerns = concerns;
+        }
+        private fn like(c: MongoConcerns) -> MongoCollection { return new MongoCollection(self.client, self.databaseName, self.name, c); }
+        // This collection with another write concern, read preference or read concern.
+        fn withWriteConcern(w: WriteConcern) -> MongoCollection { return self.like(self.concerns.withWrite(w)); }
+        fn withReadPreference(p: ReadPreference) -> MongoCollection { return self.like(self.concerns.withPreference(p)); }
+        fn withReadConcern(level: string) -> MongoCollection { return self.like(self.concerns.withRead(level)); }
+        // This collection with its operations bounded by `ctx`: when it ends they throw its error (CancelledError, or
+        // TimeoutError for a deadline), also one that is waiting for a connection or an answer.
+        // The server is told the time that is left (maxTimeMS), so it does not work on for nobody.
+        fn within(ctx: Context) -> MongoCollection { return self.like(self.concerns.within(ctx)); }
+
+        // ── writing ──────────────────────────────────────────────────────────────
+        // Inserts `doc`; its `_id`. A document without one is given a new ObjectId (in the
+        // database: `doc` stays as it is).
+        fn insertOne(doc: BsonDocument, options: BsonDocument = null, session: MongoSession = null) -> any {
+            if (doc == null) { throw new ValueError("insertOne: the document is null"); }
+            let id: any = null;
+            let ids: Array<ObjectId> = null;
+            if (doc.has("_id")) { id = doc.get("_id"); }
+            else {
+                let fresh = new ObjectId();
+                ids = new Array<ObjectId>(1);
+                ids.push(fresh);
+                id = fresh;
+            }
+            let docs = new Array<BsonDocument>(1);
+            docs.push(doc);
+            let k = self.batch("insert", "documents", docs, ids, true, options, session);
+            k.to = 1;
+            k.retry = true;
+            if (doc.__size() > 1000000) { MongoCollection.fits(k, self.client.__limits()[0]); }
+            let r = self.client.__exec(k);
+            let e = r == null ? null : MongoCollection.__gather(r, "insert", 0, null);
+            if (e != null) { e.inserted = r.getInt("n"); throw e; }
+            return id;
+        }
+        // Inserts `docs`, in as few messages as the server's limits allow; their `_id`s. Ordered, the
+        // first that fails ends it; not ordered, the others go in still. Then a MongoError tells
+        // which failed (writeErrors) and how many went in (inserted).
+        fn insertMany(docs: Array<BsonDocument>, ordered: bool = true, options: BsonDocument = null, session: MongoSession = null) -> Array<any> {
+            if (docs.isEmpty()) { return new Array<any>(); }
+            let n = docs.size();
+            let ids = new Array<any>(n);
+            let fresh = new Array<ObjectId>(n);
+            for (i, d in docs) {
+                if (d == null) { throw new ValueError("insertMany: document ${i} is null"); }
+                if (d.has("_id")) { ids.push(d.get("_id")); fresh.push(null); continue; }
+                let id = new ObjectId();
+                ids.push(id);
+                fresh.push(id);
+            }
+            let failed: MongoError = null;
+            let inserted = 0 as long;
+            let k = self.batch("insert", "documents", docs, fresh, ordered, options, session);
+            k.retry = true;
+            try {
+                self.batches(k, fn(from: int, r: BsonDocument) -> bool {
+                    inserted += r.getInt("n");
+                    failed = MongoCollection.__gather(r, "insert", from, failed);
+                    return !(failed != null && ordered && !failed.writeErrors.isEmpty());
+                });
+            } catch (e: MongoError) { e.inserted = inserted; throw e; }
+            if (failed != null) { failed.inserted = inserted; throw failed; }
+            return ids;
+        }
+        // The command that inserts, updates or deletes as `docs` say.
+        private fn batch(command: string, argument: string, docs: Array<BsonDocument>, ids: Array<ObjectId>, ordered: bool, options: BsonDocument, session: MongoSession) -> MongoCall {
+            let body = bson(command, self.name, "ordered", ordered);
+            if (options != null) { body.setAll(options); }
+            let k = self.concerns.writing(self.databaseName, body, command, session);
+            k.quiet = !self.concerns.write.acknowledged() && !(session != null && session.inTransaction());
+            k.argument = argument;
+            k.docs = docs;
+            k.ids = ids;
+            return k;
+        }
+        // Throws when one of the documents of `k` is more than the server takes.
+        private static fn fits(k: MongoCall, maxDocument: int) {
+            let most = k.name == "insert" ? maxDocument : maxDocument + 16384;
+            let ids = k.ids;
+            for (i, d in k.docs) {
+                let size = d.__size() + (ids == null || ids[i] == null ? 0 : 17);
+                if (size > most) { throw new MongoError("document ${i} is ${size} bytes: the server takes at most ${most}", 10334, "BSONObjectTooLarge", k.name); }
+            }
+        }
+        // Runs `k` in as few messages as the server's limits allow, giving each answer to `took` with the
+        // index of its first document, until that says no.
+        private fn batches(k: MongoCall, took: fn(int, BsonDocument) -> bool) {
+            let docs = k.docs;
+            let n = docs.size();
+            let limits = self.client.__limits();
+            let maxMessage = limits[1];
+            let maxBatch = limits[2];
+            MongoCollection.fits(k, limits[0]);                             // (before any is sent)
+            // (the client adds a session, times and a deadline to the command)
+            let room = maxMessage - k.body.__size() - self.databaseName.length - 1000;
+            let from = 0;
+            while (from < n) {
+                let to = from;
+                let size = 0 as long;
+                while (to < n && to - from < maxBatch) {
+                    size += docs[to].__size() + 17;
+                    if (size > room && to > from) { break; }
+                    to += 1;
+                }
+                k.from = from;
+                k.to = to;
+                k.number = 0;                                               // (each is a write of its own to try again)
+                let r = self.client.__exec(k);
+                if (r != null && !took(from, r)) { return; }
+                from = to;
+            }
+        }
+        // The write errors in answer `r`, added to `before`'s (their indexes count from `base`); null for none.
+        static fn __gather(r: BsonDocument, name: string, base: int, before: MongoError) -> MongoError {
+            let errors = r.has("writeErrors") ? MongoDatabase.__documents(r, "writeErrors") : null;
+            let concern = r.has("writeConcernError") ? r.getDocument("writeConcernError") : null;
+            if ((errors == null || errors.isEmpty()) && concern == null) { return before; }
+            let e = before;
+            if (errors != null) {
+                for (d in errors) {
+                    let w = new MongoWriteError(base + d.getInt("index") as int, d);
+                    if (e == null || e.writeErrors.isEmpty()) {
+                        let had = e == null ? null : e.writeConcernError;
+                        e = new MongoError(w.message, w.code, w.code == 11000 ? "DuplicateKey" : d.getString("codeName"), name);
+                        e.response = r.copy();
+                        e.writeConcernError = had;
+                    }
+                    e.writeErrors.push(w);
+                }
+            }
+            if (concern != null) {
+                if (e == null) {
+                    e = new MongoError("the write was made but not confirmed: " + concern.getString("errmsg"), concern.getInt("code") as int, concern.getString("codeName"), name);
+                    e.response = r.copy();
+                }
+                e.writeConcernError = concern;
+            }
+            return e;
+        }
+        // Throws the write errors an answer reports although it is ok.
+        static fn __check(r: BsonDocument, name: string) {
+            let e = MongoCollection.__gather(r, name, 0, null);
+            if (e != null) { throw e; }
+        }
+        // Runs one update or delete `item`, which changes one document or `many`; the answer, or null when none is wanted.
+        private fn write(command: string, argument: string, item: BsonDocument, many: bool, session: MongoSession) -> BsonDocument {
+            let items = new Array<BsonDocument>(1);
+            items.push(item);
+            let k = self.batch(command, argument, items, null, true, null, session);
+            k.to = 1;
+            k.retry = !many;
+            let r = self.client.__exec(k);
+            if (r != null) { MongoCollection.__check(r, command); }
+            return r;
+        }
+        private fn update(filter: BsonDocument, change: any, upsert: bool, multi: bool, options: BsonDocument, session: MongoSession) -> MongoUpdateResult {
+            let r = self.write("update", "updates", MongoCollection.__updating(filter, change, upsert, multi, options), multi, session);
+            let out = new MongoUpdateResult();
+            if (r == null) { return out; }
+            let ups = MongoDatabase.__documents(r, "upserted");
+            if (!ups.isEmpty()) { out.upsertedId = ups[0].get("_id"); }
+            out.matched = r.getInt("n") - ups.size();
+            out.modified = r.getInt("nModified");
+            return out;
+        }
+        // An update or a delete, as the commands have them.
+        static fn __updating(filter: BsonDocument, change: any, upsert: bool, multi: bool, options: BsonDocument) -> BsonDocument {
+            let item = bson("q", MongoCollection.all(filter), "u", change);
+            if (multi) { item.set("multi", true); }
+            if (upsert) { item.set("upsert", true); }
+            if (options != null) { item.setAll(options); }
+            return item;
+        }
+        static fn __deleting(filter: BsonDocument, limit: int, options: BsonDocument) -> BsonDocument {
+            let item = bson("q", MongoCollection.all(filter), "limit", limit);
+            if (options != null) { item.setAll(options); }
+            return item;
+        }
+        private static fn all(filter: BsonDocument) -> BsonDocument { return filter == null ? new BsonDocument() : filter; }
+        // An update must say what to change: a document of $operators, or a pipeline.
+        static fn __change(u: any) -> any {
+            if (u is BsonDocument) {
+                let d = u as BsonDocument;
+                if (d.isEmpty() || !Str.startsWith(d.__keyAt(4), "$")) { throw new ValueError("an update takes operators such as $set (replaceOne puts a whole document in place)"); }
+            } else if (ClassInfo.listItems(u) == null) { throw new ValueError("an update is a document or a pipeline"); }
+            return u;
+        }
+        // A document to put in another's place must be a whole one.
+        static fn __whole(doc: BsonDocument, what: string) -> BsonDocument {
+            if (!doc.isEmpty() && Str.startsWith(doc.__keyAt(4), "$")) { throw new ValueError(what + " takes a whole document, not operators such as " + doc.__keyAt(4)); }
+            return doc;
+        }
+        // Changes the first document that matches `filter` as `update` says: bson("$set", bson("age", 37)),
+        // or an array of pipeline stages. With `upsert`, one is inserted when none matches.
+        // `options` goes with the update: arrayFilters, hint, collation.
+        fn updateOne(filter: BsonDocument, update: any, upsert: bool = false, options: BsonDocument = null, session: MongoSession = null) -> MongoUpdateResult { return self.update(filter, MongoCollection.__change(update), upsert, false, options, session); }
+        // The same for every document that matches.
+        fn updateMany(filter: BsonDocument, update: any, upsert: bool = false, options: BsonDocument = null, session: MongoSession = null) -> MongoUpdateResult { return self.update(filter, MongoCollection.__change(update), upsert, true, options, session); }
+        // Puts `doc` in place of the first document that matches `filter` (its `_id` stays).
+        fn replaceOne(filter: BsonDocument, doc: BsonDocument, upsert: bool = false, options: BsonDocument = null, session: MongoSession = null) -> MongoUpdateResult {
+            return self.update(filter, MongoCollection.__whole(doc, "replaceOne"), upsert, false, options, session);
+        }
+        private fn delete(filter: BsonDocument, limit: int, options: BsonDocument, session: MongoSession) -> long {
+            let r = self.write("delete", "deletes", MongoCollection.__deleting(filter, limit, options), limit == 0, session);
+            return r == null ? -1 : r.getInt("n");
+        }
+        // Deletes the first document that matches; how many it deleted (-1 when not acknowledged).
+        fn deleteOne(filter: BsonDocument, options: BsonDocument = null, session: MongoSession = null) -> long { return self.delete(filter, 1, options, session); }
+        // Deletes every document that matches (null: all of them); how many.
+        fn deleteMany(filter: BsonDocument, options: BsonDocument = null, session: MongoSession = null) -> long { return self.delete(filter, 0, options, session); }
+
+        // Does all of `writes` (MongoWrite.insertOne(doc), .updateOne(filter, change), ...), of any kinds together, in
+        // as few messages as the server's limits allow; what they did. Ordered, they are done one after the
+        // other and the first that fails ends it; not ordered, those of a kind go together, in any order, and the
+        // others are done still. Then a MongoError tells which failed (writeErrors, by their index in
+        // `writes`) and what was done (`bulk`).
+        fn bulkWrite(writes: Array<MongoWrite>, ordered: bool = true, options: BsonDocument = null, session: MongoSession = null) -> MongoBulkResult {
+            let out = new MongoBulkResult(self.concerns.write.acknowledged() || (session != null && session.inTransaction()));
+            for (i, w in writes) { if (w == null) { throw new ValueError("bulkWrite: write ${i} is null"); } }
+            let failed: MongoError = null;
+            try {
+                for (run in MongoWrite.__runs(writes, ordered)) {
+                    let kind = writes[run[0]].kind;
+                    let docs = new Array<BsonDocument>(run.size());
+                    let ids: Array<ObjectId> = null;
+                    let one = true;
+                    if (kind == "insert") { ids = new Array<ObjectId>(run.size()); }
+                    for (i in run) {
+                        let w = writes[i];
+                        docs.push(w.item);
+                        if (w.many) { one = false; }
+                        if (ids == null) { continue; }
+                        let id = w.item.has("_id") ? null : new ObjectId();
+                        ids.push(id);
+                        out.insertedIds.put(i, id == null ? w.item.get("_id") : id);
+                    }
+                    let k = self.batch(kind, kind == "insert" ? "documents" : kind + "s", docs, ids, ordered, options, session);
+                    k.retry = one;
+                    self.batches(k, fn(from: int, r: BsonDocument) -> bool {
+                        failed = out.__add(kind, r, run, from, failed);
+                        return !(failed != null && ordered && !failed.writeErrors.isEmpty());
+                    });
+                    if (failed != null && ordered && !failed.writeErrors.isEmpty()) { break; }
+                }
+            } catch (e: MongoError) { e.bulk = out; e.inserted = out.inserted; throw e; }
+            if (failed != null) { failed.bulk = out; failed.inserted = out.inserted; throw failed; }
+            return out;
+        }
+
+        // ── finding and changing at once ─────────────────────────────────────────
+        // Changes the first document that matches `filter` (in the order of `sort`) as updateOne does, and gives it as
+        // it was before, or with `returnNew` as it is after; null when none matches (and none was
+        // upserted, or not `returnNew`). Nothing can come between the finding and the changing.
+        fn findOneAndUpdate(filter: BsonDocument, update: any, returnNew: bool = false, projection: BsonDocument = null, sort: BsonDocument = null, upsert: bool = false,
+                            options: BsonDocument = null, session: MongoSession = null) -> BsonDocument {
+            return self.modify(filter, MongoCollection.__change(update), returnNew, projection, sort, upsert, options, session);
+        }
+        // The same, putting `doc` in the document's place (its `_id` stays).
+        fn findOneAndReplace(filter: BsonDocument, doc: BsonDocument, returnNew: bool = false, projection: BsonDocument = null, sort: BsonDocument = null, upsert: bool = false,
+                             options: BsonDocument = null, session: MongoSession = null) -> BsonDocument {
+            return self.modify(filter, MongoCollection.__whole(doc, "findOneAndReplace"), returnNew, projection, sort, upsert, options, session);
+        }
+        // Deletes the first document that matches, and gives it; null when none does.
+        fn findOneAndDelete(filter: BsonDocument, projection: BsonDocument = null, sort: BsonDocument = null, options: BsonDocument = null, session: MongoSession = null) -> BsonDocument {
+            return self.modify(filter, null, false, projection, sort, false, options, session);
+        }
+        private fn modify(filter: BsonDocument, change: any, returnNew: bool, projection: BsonDocument, sort: BsonDocument, upsert: bool, options: BsonDocument, session: MongoSession) -> BsonDocument {
+            let body = bson("findAndModify", self.name, "query", MongoCollection.all(filter));
+            if (change == null) { body.set("remove", true); } else { body.set("update", change); }
+            if (returnNew) { body.set("new", true); }
+            if (projection != null) { body.set("fields", projection); }
+            if (sort != null) { body.set("sort", sort); }
+            if (upsert) { body.set("upsert", true); }
+            if (options != null) { body.setAll(options); }
+            let r = self.client.__exec(self.concerns.writing(self.databaseName, body, "findAndModify", session, true));
+            MongoCollection.__check(r, "findAndModify");
+            return r.getDocument("value");
+        }
+
+        // ── reading ──────────────────────────────────────────────────────────────
+        // The documents that match `filter`, read as they are asked for, `batchSize` at a time
+        // (0: as the server likes).
+        fn find(filter: BsonDocument = null, projection: BsonDocument = null, sort: BsonDocument = null, skip: long = 0, limit: long = 0,
+                batchSize: int = 0, maxTimeMs: long = 0, options: BsonDocument = null, session: MongoSession = null) -> MongoCursor {
+            if (skip < 0 || limit < 0 || batchSize < 0) { throw new ValueError("find: skip, limit and batchSize are not negative"); }
+            let body = self.query(filter, projection, sort, skip, limit);
+            if (batchSize > 0) { body.set("batchSize", batchSize); }
+            if (maxTimeMs > 0) { body.set("maxTimeMS", maxTimeMs); }
+            if (options != null) { body.setAll(options); }
+            return MongoCursor.__start(self.client, self.concerns.reading(self.databaseName, body, "find", session), batchSize);
+        }
+        private fn query(filter: BsonDocument, projection: BsonDocument, sort: BsonDocument, skip: long, limit: long) -> BsonDocument {
+            let body = bson("find", self.name, "filter", MongoCollection.all(filter));
+            if (projection != null) { body.set("projection", projection); }
+            if (sort != null) { body.set("sort", sort); }
+            if (skip > 0) { body.set("skip", skip); }
+            if (limit > 0) { body.set("limit", limit); }
+            return body;
+        }
+        // The first document that matches, or null.
+        fn findOne(filter: BsonDocument = null, projection: BsonDocument = null, sort: BsonDocument = null, skip: long = 0, options: BsonDocument = null, session: MongoSession = null) -> BsonDocument {
+            let body = self.query(filter, projection, sort, skip, 1);
+            body.set("singleBatch", true);
+            if (options != null) { body.setAll(options); }
+            let r = self.client.__exec(self.concerns.reading(self.databaseName, body, "find", session));
+            let batch = MongoCursor.__batch(r, "firstBatch", "find");
+            return batch.isEmpty() ? null : MongoCursor.__document(batch, 4, "find");
+        }
+        // The document whose `_id` is `id`, or null.
+        fn findById(id: any, session: MongoSession = null) -> BsonDocument { return self.findOne(bson("_id", id), session: session); }
+        // How many documents match `filter`.
+        fn countDocuments(filter: BsonDocument = null, skip: long = 0, limit: long = 0, options: BsonDocument = null, session: MongoSession = null) -> long {
+            let stages = new Array<BsonDocument>();
+            stages.push(bson("$match", MongoCollection.all(filter)));
+            if (skip > 0) { stages.push(bson("$skip", skip)); }
+            if (limit > 0) { stages.push(bson("$limit", limit)); }
+            stages.push(bson("$group", bson("_id", 1, "n", bson("$sum", 1))));
+            let r = self.aggregate(stages, options: options, session: session).first();
+            return r == null ? 0 : r.getInt("n");
+        }
+        // How many documents the collection has by its own books: quick, and exact but after a crash. (Not in a
+        // transaction: the server refuses it there.)
+        fn estimatedCount(session: MongoSession = null) -> long {
+            return self.client.__exec(self.concerns.reading(self.databaseName, bson("count", self.name), "count", session)).getInt("n");
+        }
+        // The different values field `key` has in the documents that match.
+        fn distinct(key: string, filter: BsonDocument = null, options: BsonDocument = null, session: MongoSession = null) -> Array<any> {
+            let body = bson("distinct", self.name, "key", key, "query", MongoCollection.all(filter));
+            if (options != null) { body.setAll(options); }
+            let out = self.client.__exec(self.concerns.reading(self.databaseName, body, "distinct", session)).getArray("values");
+            return out == null ? new Array<any>() : out;
+        }
+        // Runs the stages of `pipeline` over the collection: [bson("$match", ...), bson("$group", ...)].
+        fn aggregate(pipeline: Array<BsonDocument>, batchSize: int = 0, options: BsonDocument = null, session: MongoSession = null) -> MongoCursor {
+            return MongoCollection.__aggregate(self.client, self.databaseName, self.name, pipeline, batchSize, options, self.concerns, session);
+        }
+        // The changes to this collection from now on, as they are made: {operationType, documentKey, fullDocument, ...}
+        // each. hasNext() waits for the next, tryNext() no longer than `maxAwaitMs` (0: the server's second). `pipeline` picks
+        // and shapes them ({"$match": {"operationType": "insert"}}) but must keep their _id. `options` are those of
+        // $changeStream: fullDocument ("updateLookup": of updates too), fullDocumentBeforeChange, and where to
+        // start instead of now: resumeAfter or startAfter (a resumeToken()), or startAtOperationTime.
+        fn watch(pipeline: Array<BsonDocument> = null, options: BsonDocument = null, batchSize: int = 0, maxAwaitMs: int = 0, session: MongoSession = null) -> MongoChangeStream {
+            return new MongoChangeStream(self.client, self.databaseName, self.name, pipeline, options, self.concerns, session, batchSize, maxAwaitMs);
+        }
+        static fn __aggregate(client: MongoClient, db: string, on: any, pipeline: Array<BsonDocument>, batchSize: int, options: BsonDocument, concerns: MongoConcerns, session: MongoSession) -> MongoCursor {
+            if (batchSize < 0) { throw new ValueError("aggregate: batchSize is not negative"); }
+            let last = pipeline.isEmpty() || pipeline.last().isEmpty() ? "" : pipeline.last().__keyAt(4);
+            let writes = last == "$out" || last == "$merge";
+            let body = bson("aggregate", on, "pipeline", pipeline, "cursor", batchSize > 0 && !writes ? bson("batchSize", batchSize) : new BsonDocument());
+            if (options != null) { body.setAll(options); }
+            let k = concerns.reading(db, body, "aggregate", session);
+            if (writes) {
+                let w = concerns.write.toDocument();
+                if (w != null && !body.has("writeConcern") && !(session != null && session.inTransaction())) { body.set("writeConcern", w); }
+                k.write = true;
+                k.retry = false;
+                k.prefer = null;
+            }
+            return MongoCursor.__start(client, k, batchSize);
+        }
+
+        // ── indexes, and the collection itself ───────────────────────────────────
+        // Makes an index on `keys` (bson("email", 1); -1 for descending, "text", "2dsphere") unless
+        // it is there; its name ("email_1" unless given). `options` goes with the
+        // index: expireAfterSeconds, partialFilterExpression, sparse.
+        fn createIndex(keys: BsonDocument, unique: bool = false, name: string = "", options: BsonDocument = null, session: MongoSession = null) -> string {
+            if (keys.isEmpty()) { throw new ValueError("an index needs a field"); }
+            let called = name;
+            if (called == "") { called = options != null && options.has("name") ? options.getString("name") : MongoCollection.indexName(keys); }
+            let index = bson("key", keys, "name", called);
+            if (unique) { index.set("unique", true); }
+            if (options != null) { index.setAll(options); }
+            index.set("name", called);
+            let body = bson("createIndexes", self.name, "indexes", bsonArray(index));
+            MongoCollection.__check(self.client.__exec(self.concerns.writing(self.databaseName, body, "createIndexes", session)), "createIndexes");
+            return called;
+        }
+        private static fn indexName(keys: BsonDocument) -> string {
+            let parts = new Array<string>();
+            for ((k, v) in keys) { parts.push(k + "_" + "${v}"); }
+            return Str.join(parts, "_");
+        }
+        // The indexes: {name, key, unique, ...} each (none for a collection that is not there).
+        fn listIndexes(session: MongoSession = null) -> Array<BsonDocument> {
+            try {
+                return MongoCursor.__start(self.client, self.concerns.asking(self.databaseName, bson("listIndexes", self.name, "cursor", new BsonDocument()), "listIndexes", session), 0).toArray();
+            } catch (e: MongoError) { if (e.code != 26) { throw e; } }
+            return new Array<BsonDocument>();
+        }
+        // Drops an index: the one with the name `which` ("*": all but the one on `_id`), or the one createIndex
+        // made for the keys `which`.
+        fn dropIndex(which: any, session: MongoSession = null) {
+            if (!(which is string || which is BsonDocument)) { throw new ValueError("dropIndex takes an index's name or its keys"); }
+            let body = bson("dropIndexes", self.name, "index", which is string ? which as string : MongoCollection.indexName(which as BsonDocument));
+            MongoCollection.__check(self.client.__exec(self.concerns.writing(self.databaseName, body, "dropIndexes", session)), "dropIndexes");
+        }
+        // Drops the collection, with its documents and indexes; whether it was there.
+        fn drop(session: MongoSession = null) -> bool {
+            try {
+                let r = self.client.__exec(self.concerns.writing(self.databaseName, bson("drop", self.name), "drop", session));
+                MongoCollection.__check(r, "drop");
+                return r.has("ns");
+            } catch (e: MongoError) { if (e.code != 26) { throw e; } }      // (from 7.0 on that is no error)
+            return false;
+        }
+    }
+
+    // The documents of a query or an aggregation, one after the other: `for (doc in cursor)`.
+    // It holds one batch, and asks for the next when that is used up. One that is dropped,
+    // or closed, before its end is closed on the server too. It is for one thread at a time.
+    class MongoCursor implements Iterator<BsonDocument> {
+        private client: MongoClient
+        private db: string
+        private from: string = ""                 // the collection to ask for more of
+        private id: long = 0                      // 0: the server has no more
+        private address: string                   // the server that has it
+        private batch: BsonDocument               // the array of documents, in the answer it came in
+        private off: int = 4                      // the next of them
+        private size: int
+        private ctx: Context
+        private session: MongoSession
+        private transaction: long                 // the number of the one it is a part of (0: none)
+        // Of a change stream: how long the server waits for more (0: its own time), and what it said last of where it is.
+        private follows: bool = false
+        private wait: int = 0
+        private token: BsonDocument = null
+        private time: BsonTimestamp = null
+        private constructor(client: MongoClient, k: MongoCall, size: int) {
+            self.client = client;
+            self.db = k.db;
+            self.address = k.address;
+            self.size = size;
+            self.ctx = k.ctx;
+            self.session = k.session;
+            self.transaction = k.session == null ? 0 : k.session.__open();
+        }
+        destructor() { self.close(); }
+
+        // Runs `k`, whose answer is a cursor.
+        static fn __start(client: MongoClient, k: MongoCall, batchSize: int) -> MongoCursor {
+            let r = client.__exec(k);
+            k.address = k.answered;
+            let cur = new MongoCursor(client, k, batchSize);
+            cur.load(r, "firstBatch", k.name);
+            MongoCollection.__check(r, k.name);
+            return cur;
+        }
+        // The same, for a change stream.
+        static fn __follow(client: MongoClient, k: MongoCall, batchSize: int, wait: int) -> MongoCursor {
+            let r = client.__exec(k);
+            k.address = k.answered;
+            let cur = new MongoCursor(client, k, batchSize);
+            cur.follows = true;
+            cur.wait = wait;
+            cur.load(r, "firstBatch", k.name);
+            return cur;
+        }
+        // Whether a document is here already; asks for more once; and where the server had looked to by the end of
+        // the batch, and when it answered (null: it did not say).
+        fn __ready() -> bool { return self.off < self.batch.__size() - 1; }
+        fn __more() { self.more(); }
+        fn __token() -> BsonDocument { return self.token; }
+        fn __time() -> BsonTimestamp { return self.time; }
+        private fn load(r: BsonDocument, key: string, name: string) {
+            self.batch = MongoCursor.__batch(r, key, name);
+            self.off = 4;
+            let c = r.__inner("cursor", 3);
+            self.id = c.getInt("id");
+            let ns = c.getString("ns");
+            if (Str.startsWith(ns, self.db + ".")) { self.from = ns[self.db.length + 1..]; }
+            if (self.follows) {
+                let t = c.__inner("postBatchResumeToken", 3);
+                self.token = t == null ? null : t.copy();
+                let at = r.get("operationTime");
+                self.time = at is BsonTimestamp ? at as BsonTimestamp : null;
+            }
+        }
+        static fn __batch(r: BsonDocument, key: string, name: string) -> BsonDocument {
+            let c = r.__inner("cursor", 3);
+            let b: BsonDocument = c == null ? null : c.__inner(key, 4);
+            if (b == null) { throw new MongoError("the server's answer to " + name + " has no cursor." + key, 17, "ProtocolError", name); }
+            return b;
+        }
+        static fn __document(batch: BsonDocument, off: int, name: string) -> BsonDocument {
+            let d = batch.__docAt(off);
+            if (d == null) { throw new MongoError("the server's answer to " + name + " has something else than a document in its batch", 17, "ProtocolError", name); }
+            return d;
+        }
+        // Whether there is another document (asking the server for more when need be).
+        public fn hasNext() -> bool {
+            while (self.off >= self.batch.__size() - 1) {
+                if (self.id == 0) { return false; }
+                self.more();
+            }
+            return true;
+        }
+        private fn more() {
+            let body = new BsonDocument().setLong("getMore", self.id).set("collection", self.from);
+            if (self.size > 0) { body.set("batchSize", self.size); }
+            if (self.wait > 0) { body.set("maxTimeMS", self.wait); }
+            let id = self.id;
+            self.id = 0;                                                // (should this fail, there is no asking again)
+            self.batch = new BsonDocument();                            // (its memory goes before the next one's comes)
+            self.off = 4;
+            let s = self.session;
+            if (self.transaction != 0 && s.__open() != self.transaction) { throw new StateError("the cursor's transaction is over"); }
+            let k = new MongoCall(self.db, body, "getMore", null);
+            k.address = self.address;
+            k.session = s;
+            k.ctx = self.ctx;
+            k.more = true;
+            let r = self.client.__exec(k);
+            self.id = id;
+            self.load(r, "nextBatch", "getMore");
+        }
+        // The next document (StateError when there is none).
+        public fn next() -> BsonDocument {
+            if (!self.hasNext()) { throw new StateError("the cursor has no more documents"); }
+            let d = MongoCursor.__document(self.batch, self.off, "find");
+            self.off = self.batch.__next(self.off);
+            return d;
+        }
+        // The next document or null, closing the cursor.
+        fn first() -> BsonDocument {
+            let d: BsonDocument = null;
+            if (self.hasNext()) { d = self.next(); }
+            self.close();
+            return d;
+        }
+        // Every document left.
+        fn toArray() -> Array<BsonDocument> {
+            let out = new Array<BsonDocument>();
+            while (self.hasNext()) { out.push(self.next()); }
+            return out;
+        }
+        // Calls `f` with each document left.
+        fn each(f: fn(BsonDocument)) { while (self.hasNext()) { f(self.next()); } }
+        // Whether the server has it open still.
+        fn isOpen() -> bool { return self.id != 0; }
+        // The cursor's id on the server (0 once it has no more).
+        fn cursorId() -> long { return self.id; }
+        // Ends it, on the server too. (What was read of it and not yet taken is dropped.)
+        fn close() {
+            let id = self.id;
+            self.id = 0;
+            if (self.batch != null) { self.off = self.batch.__size(); }
+            // (one of a transaction ends with it)
+            if (id != 0 && self.client != null && self.transaction == 0) { self.client.__kill(new MongoOrphan(self.db, self.from, id, self.address, self.session == null ? null : self.session.id())); }
+        }
+    }
+}

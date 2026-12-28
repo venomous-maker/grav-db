@@ -1,0 +1,239 @@
+// mongo_servers.grav — what a MongoClient knows of the servers it talks to: which of them there are,
+// which is the primary, and which may answer a read. (Server discovery, monitoring and selection
+// of the drivers' specifications.) Nothing here waits, locks or connects: the client does,
+// in mongo.grav, and holds its lock around every call.
+import "std"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    enum MongoServerKind { Unknown, Standalone, Mongos, Primary, Secondary, Other }
+
+    // What a server's answer to "hello" says, read once (ValueError when it makes no sense).
+    class MongoHello {
+        public kind: MongoServerKind = MongoServerKind.Standalone
+        public setName: string
+        // Its own name in the set's configuration, and every member's.
+        public me: string
+        public hosts: Array<MongoHost> = new Array<MongoHost>()
+        public primary: string
+        public tags: BsonDocument
+        public setVersion: long
+        public electionId: ObjectId
+        public wire: int
+        // When the last write it has was made, in ms since 1970.
+        public lastWriteMs: long = 0
+        // How long an unused session lives there (0: it has none).
+        public sessionMinutes: int
+        constructor(r: BsonDocument) {
+            self.setName = r.getString("setName");
+            self.me = Str.lower(r.getString("me"));
+            self.primary = Str.lower(r.getString("primary"));
+            self.tags = r.getDocument("tags");
+            self.setVersion = r.getInt("setVersion");
+            self.electionId = r.getObjectId("electionId");
+            self.wire = r.getInt("maxWireVersion") as int;
+            self.sessionMinutes = r.getInt("logicalSessionTimeoutMinutes") as int;
+            let w = r.getDocument("lastWrite");
+            let at = w == null ? null : w.getDateTime("lastWriteDate");
+            if (at != null) { self.lastWriteMs = at.unix() * 1000 + at.micros() / 1000; }
+            for (list in ["hosts", "passives", "arbiters"]) {
+                let names = r.getArray(list);
+                if (names != null) { for (n in names) { self.hosts.push(MongoOptions.__hostOf("${n}")); } }
+            }
+            if (r.getBool("isreplicaset")) { self.kind = MongoServerKind.Other; }     // (a set not yet set up)
+            else if (self.setName != "") {
+                self.kind = r.getBool("hidden") ? MongoServerKind.Other
+                    : r.getBool("isWritablePrimary") || r.getBool("ismaster") ? MongoServerKind.Primary
+                    : r.getBool("secondary") ? MongoServerKind.Secondary : MongoServerKind.Other;
+            } else if (r.getString("msg") == "isdbgrid") { self.kind = MongoServerKind.Mongos; }
+        }
+    }
+
+    // One server: what is known of it, and the connections to it that nobody uses just now.
+    class MongoServer {
+        public host: MongoHost
+        public address: string
+        public kind: MongoServerKind = MongoServerKind.Unknown
+        public tags: BsonDocument = null
+        // How long it takes to answer (a moving average, in ms), what it had written, and when it said so.
+        public rttMs: float = -1.0
+        public lastWriteMs: long = 0
+        public seenMs: long = 0
+        // Why it is unknown, when it could not be asked.
+        public why: string = ""
+        public idle: Array<MongoConnection> = new Array<MongoConnection>()
+        public orphans: Array<MongoOrphan> = new Array<MongoOrphan>()
+        // As many as may be open at once.
+        public slots: Semaphore
+        // Goes up when its connections are no good any more: one from before is closed when it comes back.
+        public generation: int = 0
+        // The connection that asks how it is, whether that is happening now, and when it last began.
+        public monitor: MongoConnection = null
+        public probing: bool = false
+        public askedMs: long = -1000000000
+        // Whether it has left the set.
+        public gone: bool = false
+        constructor(host: MongoHost, poolSize: int) { self.host = host; self.address = host.toString(); self.slots = new Semaphore(poolSize); }
+        fn readable() -> bool { return self.kind == MongoServerKind.Primary || self.kind == MongoServerKind.Secondary; }
+    }
+
+    // All of them.
+    class MongoServers {
+        public all: Array<MongoServer> = new Array<MongoServer>()
+        // Whether they are a replica set, to be followed; otherwise they are servers to try in turn.
+        public following: bool = false
+        public setName: string = ""
+        // Connections no longer of use, for the client to close once it has let go of its lock.
+        public trash: Array<MongoConnection> = new Array<MongoConnection>()
+        private poolSize: int
+        private maxSetVersion: long = 0
+        private maxElectionId: ObjectId = null
+        constructor(hosts: Array<MongoHost>, poolSize: int) {
+            self.poolSize = poolSize;
+            for (h in hosts) { if (self.find(h.toString()) == null) { self.all.push(new MongoServer(h, poolSize)); } }
+        }
+        fn find(address: string) -> MongoServer {
+            for (s in self.all) { if (s.address == address) { return s; } }
+            return null;
+        }
+        fn primary() -> MongoServer {
+            for (s in self.all) { if (s.kind == MongoServerKind.Primary) { return s; } }
+            return null;
+        }
+
+        // ── what is learnt ───────────────────────────────────────────────────────
+        // Server `s` answered `h`, after `rttMs`.
+        fn learn(s: MongoServer, h: MongoHello, rttMs: float, now: long) {
+            if (s.gone) { return; }
+            s.seenMs = now;
+            s.why = "";
+            s.rttMs = s.rttMs < 0.0 ? rttMs : 0.2 * rttMs + 0.8 * s.rttMs;
+            if (!self.following) { s.kind = h.kind; return; }
+            if (h.setName == "" || h.setName != self.setName) {
+                // (one that has not joined yet is waited for; one of another set is not ours)
+                if (h.setName != "" || h.kind == MongoServerKind.Mongos || h.kind == MongoServerKind.Standalone) { self.remove(s); } else { s.kind = MongoServerKind.Unknown; }
+                return;
+            }
+            s.tags = h.tags;
+            s.lastWriteMs = h.lastWriteMs;
+            if (h.kind == MongoServerKind.Primary) {
+                if (self.old(h)) { s.kind = MongoServerKind.Unknown; s.why = "it was primary before another was elected"; return; }
+                for (o in self.all) { if (o != s && o.kind == MongoServerKind.Primary) { o.kind = MongoServerKind.Unknown; } }
+                s.kind = MongoServerKind.Primary;
+                // The primary knows who the members are.
+                self.add(h.hosts);
+                for (i in self.all.size() - 1..=0 step -1) {
+                    let o = self.all[i];
+                    let listed = false;
+                    for (m in h.hosts) { if (m.toString() == o.address) { listed = true; } }
+                    if (!listed) { self.remove(o); }
+                }
+                return;
+            }
+            s.kind = h.kind;
+            if (self.primary() == null) { self.add(h.hosts); }
+            if (h.me != "" && h.me != s.address) { self.remove(s); }               // (it goes by another name, which was added)
+        }
+        // Whether a primary that says `h` was elected before one already seen: it has not noticed yet.
+        private fn old(h: MongoHello) -> bool {
+            let most = self.maxElectionId;
+            let e = h.electionId;
+            if (h.wire >= 17) {
+                let c = most == null ? (e == null ? 0 : 1) : e == null ? -1 : e.compareTo(most);
+                if (c < 0 || (c == 0 && h.setVersion < self.maxSetVersion)) { return true; }
+                self.maxElectionId = e;
+                self.maxSetVersion = h.setVersion;
+                return false;
+            }
+            if (e != null && h.setVersion > 0) {
+                if (most != null && (self.maxSetVersion > h.setVersion || (self.maxSetVersion == h.setVersion && e.compareTo(most) < 0))) { return true; }
+                self.maxElectionId = e;
+            }
+            if (h.setVersion > self.maxSetVersion) { self.maxSetVersion = h.setVersion; }
+            return false;
+        }
+        private fn add(hosts: Array<MongoHost>) { for (h in hosts) { if (self.find(h.toString()) == null) { self.all.push(new MongoServer(h, self.poolSize)); } } }
+        private fn remove(s: MongoServer) {
+            s.gone = true;
+            self.clear(s);
+            if (s.monitor != null && !s.probing) { self.trash.push(s.monitor); s.monitor = null; }
+            for (i in 0..self.all.size()) { if (self.all[i] == s) { self.all.removeAt(i); return; } }
+        }
+        // Server `s` cannot be reached.
+        fn lost(s: MongoServer, why: string) { s.kind = MongoServerKind.Unknown; s.rttMs = -1.0; s.why = why; self.clear(s); }
+        // The connections to `s` are no good any more.
+        fn clear(s: MongoServer) {
+            s.generation += 1;
+            for (c in s.idle) { self.trash.push(c); }
+            s.idle.clear();
+        }
+
+        // ── which to ask ─────────────────────────────────────────────────────────
+        // The member of the set for a read with preference `p` (null: for a write), or null when none
+        // will do just now. `turn` shares the reads out among those that are as good; `heartbeatMs` is how old
+        // what is known may be, and `windowMs` how much slower than the quickest one may be.
+        fn pick(p: ReadPreference, turn: long, heartbeatMs: long, windowMs: long) -> MongoServer {
+            if (p == null || p.mode == "primary") { return self.primary(); }
+            if (p.mode == "nearest") { return self.among(p, true, turn, heartbeatMs, windowMs); }
+            if (p.mode == "primaryPreferred") { let s = self.primary(); if (s != null) { return s; } }
+            let s = self.among(p, false, turn, heartbeatMs, windowMs);
+            return s == null && p.mode == "secondaryPreferred" ? self.primary() : s;
+        }
+        private fn among(p: ReadPreference, primaryToo: bool, turn: long, heartbeatMs: long, windowMs: long) -> MongoServer {
+            let good = new Array<MongoServer>();
+            for (s in self.all) {
+                if (!(s.kind == MongoServerKind.Secondary || (primaryToo && s.kind == MongoServerKind.Primary))) { continue; }
+                if (p.maxStalenessSeconds > 0 && self.behindMs(s, heartbeatMs) > p.maxStalenessSeconds * 1000) { continue; }
+                good.push(s);
+            }
+            let tags = p.tags;
+            if (tags != null && !tags.isEmpty()) {
+                let some = new Array<MongoServer>();
+                for (want in tags) {
+                    for (s in good) { if (MongoServers.tagged(s, want)) { some.push(s); } }
+                    if (!some.isEmpty()) { break; }
+                }
+                good = some;
+            }
+            if (good.isEmpty()) { return null; }
+            let least = 1e18;
+            for (s in good) { least = Math.min(least, s.rttMs); }
+            let near = 0;
+            for (s in good) { if (s.rttMs <= least + windowMs) { near += 1; } }
+            let k = turn % near;
+            for (s in good) { if (s.rttMs <= least + windowMs) { if (k == 0) { return s; } k -= 1; } }
+            return null;
+        }
+        private static fn tagged(s: MongoServer, want: BsonDocument) -> bool {
+            for ((k, v) in want) { if (s.tags == null || !s.tags.has(k) || s.tags.getString(k) != "${v}") { return false; } }
+            return true;
+        }
+        // How far behind the primary (or, without one, the furthest secondary) `s` may be.
+        private fn behindMs(s: MongoServer, heartbeatMs: long) -> long {
+            if (s.kind == MongoServerKind.Primary) { return 0; }
+            let p = self.primary();
+            if (p != null) { return (s.seenMs - s.lastWriteMs) - (p.seenMs - p.lastWriteMs) + heartbeatMs; }
+            let most = 0 as long;
+            for (o in self.all) { if (o.kind == MongoServerKind.Secondary && o.lastWriteMs > most) { most = o.lastWriteMs; } }
+            return most - s.lastWriteMs + heartbeatMs;
+        }
+        // What is known of each, for an error message.
+        fn toString() -> string {
+            let parts = new Array<string>();
+            for (s in self.all) { parts.push(s.address + " is " + MongoServers.word(s.kind) + (s.why == "" ? "" : " (" + s.why + ")")); }
+            return Str.join(parts, "; ");
+        }
+        static fn word(k: MongoServerKind) -> string {
+            switch (k) {
+                case MongoServerKind.Standalone: return "standalone"
+                case MongoServerKind.Mongos: return "mongos"
+                case MongoServerKind.Primary: return "primary"
+                case MongoServerKind.Secondary: return "secondary"
+                case MongoServerKind.Other: return "other"
+                default: return "unknown"
+            }
+        }
+    }
+}

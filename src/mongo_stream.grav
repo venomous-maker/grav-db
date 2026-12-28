@@ -1,0 +1,141 @@
+// mongo_stream.grav — MongoDB change streams: being told of every change to a collection, a database or
+// all of them, as it is made.
+//
+//   for (change in orders.watch()) {
+//       print(change.getString("operationType") + " ${change.path("documentKey._id")}")
+//   }
+//
+// A stream goes on by itself, from the change after the last one it gave, when the connection fails or
+// there is a new primary. It needs a replica set or mongos.
+import "std"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    class MongoChangeStream implements Iterator<BsonDocument> {
+        private client: MongoClient
+        private db: string
+        private on: any                           // the collection's name, or 1 for all of the database
+        private pipeline: Array<BsonDocument>
+        private stage: BsonDocument               // the options of $changeStream but for where to start
+        private concerns: MongoConcerns
+        private session: MongoSession
+        private size: int
+        private wait: int
+        private cur: MongoCursor = null
+        private token: BsonDocument               // to start after this change, or
+        private after: string = "resumeAfter"     //   (by which option)
+        private at: BsonTimestamp                 // from this time, or (null) from now
+        private over: bool = false
+        private failed: int = 0                   // times in a row that it had to start again
+
+        constructor(client: MongoClient, db: string, on: any, pipeline: Array<BsonDocument>, options: BsonDocument, concerns: MongoConcerns, session: MongoSession, batchSize: int, maxAwaitMs: int) {
+            if (batchSize < 0 || maxAwaitMs < 0) { throw new ValueError("watch: batchSize and maxAwaitMs are not negative"); }
+            if (session != null && session.inTransaction()) { throw new StateError("a change stream does not go in a transaction"); }
+            self.client = client;
+            self.db = db;
+            self.on = on;
+            self.pipeline = pipeline == null ? new Array<BsonDocument>() : pipeline;
+            self.stage = options == null ? new BsonDocument() : options.copy();
+            self.concerns = concerns;
+            self.session = session;
+            self.size = batchSize;
+            self.wait = maxAwaitMs;
+            let starts = 0;
+            for (name in ["resumeAfter", "startAfter"]) {
+                let t = self.stage.getDocument(name);
+                if (t != null) { self.token = t.copy(); self.after = name; starts += 1; self.stage.remove(name); }
+            }
+            let t = self.stage.get("startAtOperationTime");
+            if (t != null) {
+                if (!(t is BsonTimestamp)) { throw new ValueError("startAtOperationTime is a BsonTimestamp"); }
+                self.at = t as BsonTimestamp;
+                starts += 1;
+                self.stage.remove("startAtOperationTime");
+            }
+            if (starts > 1) { throw new ValueError("a change stream starts at one place: resumeAfter, startAfter or startAtOperationTime"); }
+            self.start();                                                   // (changes from now on are seen)
+        }
+
+        private fn start() {
+            let from = self.stage.copy();
+            if (self.token != null) { from.set(self.after, self.token); }
+            else if (self.at != null) { from.set("startAtOperationTime", self.at); }
+            let all: Array<BsonDocument> = [bson("$changeStream", from)];
+            for (p in self.pipeline) { all.push(p); }
+            let body = bson("aggregate", self.on, "pipeline", all, "cursor", self.size > 0 ? bson("batchSize", self.size) : new BsonDocument());
+            self.cur = MongoCursor.__follow(self.client, self.concerns.reading(self.db, body, "aggregate", self.session), self.size, self.wait);
+            // (servers before 4.0.7 give no place to go on from until the first change)
+            if (self.token == null && self.at == null && self.cur.__token() == null && !self.cur.__ready()) { self.at = self.cur.__time(); }
+            self.note();
+        }
+        // An empty batch tells how far the server has looked.
+        private fn note() { if (!self.cur.__ready()) { self.pass(self.cur.__token()); } }
+        private fn pass(token: BsonDocument) { if (token != null) { self.token = token; self.after = "resumeAfter"; } }
+
+        // Waits for a change: until there is one, or once.
+        private fn look(once: bool) -> bool {
+            while (!self.over) {
+                if (self.cur != null && self.cur.__ready()) { return true; }
+                if (self.cur != null && !self.cur.isOpen()) { self.over = true; break; }     // (what was watched is gone: "invalidate" was the last)
+                if (self.cur == null) { self.start(); }
+                else {
+                    let c = self.cur;
+                    self.cur = null;                                        // (should this fail in any way, it starts anew)
+                    try {
+                        c.__more();
+                        self.cur = c;
+                        self.failed = 0;
+                        self.note();
+                    } catch (e: MongoError) {
+                        self.failed += 1;
+                        if (!MongoChangeStream.passing(e) || self.failed > 5) { throw e; }
+                        continue;                                           // (which is no answer yet)
+                    }
+                }
+                if (once) { return self.cur.__ready(); }
+            }
+            return false;
+        }
+        // Whether the stream can go on elsewhere after `e`.
+        private static fn passing(e: MongoError) -> bool {
+            if (e.response == null) { return e.code == 6 || e.code == 89 || e.code == 9001 || e.code == 133 || e.code == 43; }
+            if (e.code == 43 || e.hasLabel("ResumableChangeStreamError")) { return true; }
+            switch (e.code) {                                               // (servers before 4.4 give no label)
+                case 6, 7, 63, 89, 91, 133, 150, 189, 234, 262, 9001, 10107, 11600, 11602, 13388, 13435, 13436: return true
+                default: return false
+            }
+        }
+        // Waits until there is a change; false when there will be no more, since the collection or the
+        // database was dropped or renamed, or the stream is closed.
+        public fn hasNext() -> bool { return self.look(false); }
+        // The next change, waiting for it (StateError when there will be none).
+        public fn next() -> BsonDocument {
+            if (!self.hasNext()) { throw new StateError("the change stream has ended"); }
+            return self.take();
+        }
+        // The next change if there is one, or comes within maxAwaitMs (about a second unless that says otherwise); else null.
+        fn tryNext() -> BsonDocument { return self.look(true) ? self.take() : null; }
+        private fn take() -> BsonDocument {
+            let d = self.cur.next();
+            let id = d.getDocument("_id");
+            if (id == null) {
+                self.close();
+                throw new MongoError("a change came without its _id, which is needed to go on after it: the pipeline must keep that field", 17, "ProtocolError", "getMore");
+            }
+            self.pass(id.copy());
+            self.note();
+            return d;
+        }
+        // Where the stream is: the `resumeAfter` for another, now or in another run of the program, that goes
+        // on after the last change given. (null: nothing was told yet.)
+        fn resumeToken() -> BsonDocument { return self.token == null ? null : self.token.copy(); }
+        fn isOpen() -> bool { return !self.over; }
+        // Ends it, on the server too.
+        fn close() {
+            self.over = true;
+            if (self.cur != null) { self.cur.close(); self.cur = null; }
+        }
+    }
+}

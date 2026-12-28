@@ -1,0 +1,264 @@
+// mongo_session.grav — MongoDB sessions and transactions.
+//
+//   let s = client.startSession()
+//   s.withTransaction(fn() {
+//       accounts.updateOne(bson("_id", "a"), bson("$inc", bson("n", -5)), session: s)
+//       accounts.updateOne(bson("_id", "b"), bson("$inc", bson("n", 5)), session: s)
+//   })
+//   s.close()
+//
+// Transactions need a replica set or mongos: a server alone refuses them.
+import "std"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    // A session as the server knows it: its id, and the number of its latest transaction or
+    // retryable write. The client keeps those that are done with for the next to use.
+    class MongoServerSession {
+        // {id: a random UUID}.
+        public id: BsonDocument
+        public number: long = 0
+        public usedMs: long = 0
+        // Whether a connection failed while it was in use: the server may be busy with it still.
+        public dirty: bool = false
+        constructor() {
+            let b = Crypto.randomBytes(16);
+            b[6] = (b[6] & 15 | 64) as byte;
+            b[8] = (b[8] & 63 | 128) as byte;
+            self.id = bson("id", new BsonBinary(b, 4));
+        }
+    }
+
+    // How a transaction reads and is committed. What is not given is as the client has it.
+    class MongoTransactionOptions {
+        // "snapshot", "majority" or "local".
+        public readConcern: string
+        public writeConcern: WriteConcern
+        // How long the server may take to commit, in ms (0: any time).
+        public maxCommitTimeMs: long
+        constructor(readConcern: string = "", writeConcern: WriteConcern = null, maxCommitTimeMs: long = 0) {
+            if (writeConcern != null && !writeConcern.acknowledged()) { throw new ValueError("a transaction cannot have a write concern of w: 0"); }
+            self.readConcern = readConcern;
+            self.writeConcern = writeConcern;
+            self.maxCommitTimeMs = maxCommitTimeMs;
+        }
+    }
+
+    // Operations that belong together: give it to each as `session: s`. Reads in it see the writes
+    // made in it before them, whichever member answers (causal consistency, unless that is turned
+    // off), and it can have transactions, one at a time. It is for one thread at a time.
+    // Close it when done; one that is dropped is closed too.
+    class MongoSession {
+        public client: MongoClient
+        public causalConsistency: bool
+        // The time on the server of its latest operation (null before the first, or from a server alone).
+        public operationTime: BsonTimestamp = null
+        private defaults: MongoTransactionOptions
+        private options: MongoTransactionOptions = null
+        private ctx: Context = null
+        private inner: MongoServerSession
+        private state: int = 0                    // 0 no transaction, 1 begun here, 2 the server knows it, 3 committed, 4 aborted
+        private sent: bool = false                // whether the server was told of the one that was committed
+        private pin: string = ""                  // the mongos that has the transaction
+        private token: BsonDocument = null        // what another mongos needs to end it
+        private open: bool = true
+
+        // (client.startSession() makes them.)
+        constructor(client: MongoClient, inner: MongoServerSession, causal: bool, defaults: MongoTransactionOptions) {
+            self.client = client;
+            self.inner = inner;
+            self.causalConsistency = causal;
+            self.defaults = defaults == null ? new MongoTransactionOptions() : defaults;
+        }
+        destructor() { self.close(); }
+
+        // Its id, as the server has it: {id: a UUID}.
+        fn id() -> BsonDocument { return self.inner.id.copy(); }
+        fn isOpen() -> bool { return self.open; }
+        // Whether a transaction is open.
+        fn inTransaction() -> bool { return self.state == 1 || self.state == 2; }
+        // Makes reads in it see all that another session (or another program) had seen by `t`.
+        fn advanceOperationTime(t: BsonTimestamp) { if (t != null && (self.operationTime == null || MongoClient.__later(t, self.operationTime))) { self.operationTime = t; } }
+        // Ends it, aborting a transaction that is open still.
+        fn close() {
+            if (!self.open) { return; }
+            if (self.inTransaction()) { try { self.abortTransaction(); } catch (e: Exception) { } }      // (the server ends it in time)
+            self.open = false;
+            self.client.__giveBack(self.inner);
+        }
+
+        // ── transactions ─────────────────────────────────────────────────────────
+        // Begins a transaction: what is done with this session until it is committed or aborted takes
+        // effect all together or not at all. The server hears of it with the first operation.
+        fn startTransaction(options: MongoTransactionOptions = null) {
+            self.check();
+            if (self.inTransaction()) { throw new StateError("the session has a transaction open already"); }
+            let o = options == null ? self.defaults : options;
+            self.options = o;
+            self.state = 1;
+            self.sent = false;
+            self.pin = "";
+            self.token = null;
+            self.inner.number += 1;
+        }
+        // Commits it. A MongoError with the label "UnknownTransactionCommitResult" means that it may
+        // have been committed or not: calling this again is safe then, and finds out.
+        fn commitTransaction() {
+            self.check();
+            if (self.state == 0) { throw new StateError("there is no transaction to commit"); }
+            if (self.state == 4) { throw new StateError("the transaction was aborted: it cannot be committed"); }
+            let again = self.state == 3;
+            if (self.state == 1) { self.state = 3; return; }                 // (nothing was done in it)
+            if (again && !self.sent) { return; }
+            self.state = 3;
+            self.sent = true;
+            let body = bson("commitTransaction", 1);
+            let w = self.writeConcern();
+            let d = w.toDocument();
+            if (d != null) { body.set("writeConcern", d); }
+            if (again) { MongoSession.__firmer(body); }
+            if (self.options.maxCommitTimeMs > 0) { body.set("maxTimeMS", self.options.maxCommitTimeMs); }
+            try {
+                let r = self.end(body, "commitTransaction");
+                MongoCollection.__check(r, "commitTransaction");
+            } catch (e: MongoError) {
+                let c = e.writeConcernError;
+                if (e.isNetwork() || e.__unselected || e.hasLabel("RetryableWriteError") || e.code == 50 || (c != null && e.code != 79 && e.code != 100)) {
+                    e.__label("UnknownTransactionCommitResult");
+                    self.pin = "";
+                }
+                throw e;
+            }
+        }
+        // Undoes it. (An error of the server's in this is of no matter, and not told: a transaction that is not
+        // committed is undone in the end.)
+        fn abortTransaction() {
+            self.check();
+            if (self.state == 0) { throw new StateError("there is no transaction to abort"); }
+            if (self.state == 3) { throw new StateError("the transaction was committed: it cannot be aborted"); }
+            if (self.state == 4) { throw new StateError("the transaction was aborted already"); }
+            let told = self.state == 2;
+            self.state = 4;
+            if (!told) { return; }
+            let body = bson("abortTransaction", 1);
+            let d = self.writeConcern().toDocument();
+            if (d != null) { body.set("writeConcern", d); }
+            // (also when the work's own time is up: that is often why it is aborted)
+            let ctx = self.ctx;
+            self.ctx = Context.withTimeout(10000);
+            try { self.end(body, "abortTransaction"); } catch (e: Exception) { }      // (see above)
+            self.ctx = ctx;
+            self.pin = "";
+        }
+        // Runs `body` in a transaction: committed when it returns, aborted when it throws (and the
+        // exception goes on). When the server says it was only bad luck (another transaction was in the
+        // way, a new primary was elected) `body` is run again from its beginning, for up to 120 s;
+        // so it should do nothing outside of the transaction that must not happen twice.
+        // `ctx` bounds all of it: its waits, and each operation of the session's meanwhile.
+        fn withTransaction(body: fn(), options: MongoTransactionOptions = null, ctx: Context = null) {
+            let before = self.ctx;
+            if (ctx != null) { self.ctx = ctx; }
+            try { self.attempts(body, options, self.ctx); } finally { self.ctx = before; }
+        }
+        private fn attempts(body: fn(), options: MongoTransactionOptions, ctx: Context) {
+            let until = Time.monotonicMs() + 120000;
+            let wait = 5.0;
+            while (true) {
+                if (ctx != null) { ctx.check(); }
+                self.startTransaction(options);
+                let bad: Exception = null;
+                try { body(); } catch (e: Exception) { bad = e; }
+                if (bad != null) {
+                    if (self.inTransaction()) { self.abortTransaction(); }
+                    if (!MongoSession.labelled(bad, "TransientTransactionError") || Time.monotonicMs() >= until) { throw bad; }
+                } else {
+                    if (!self.inTransaction()) { return; }                  // (body ended it itself)
+                    bad = self.commitFor(until, ctx);
+                    if (bad == null) { return; }
+                }
+                // Those that met wait each for a time of its own, so as not to meet again.
+                let ms = (wait * (Crypto.randomBytes(1)[0] as float / 255.0)) as long;
+                wait = Math.min(wait * 1.5, 500.0);
+                if (ctx != null) { ctx.sleep(ms); } else { Thread.sleepMs(ms as int); }
+            }
+        }
+        // Commits, asking again while the server does not know; the error for which all of it is to be done again, or null.
+        private fn commitFor(until: long, ctx: Context) -> Exception {
+            while (true) {
+                if (ctx != null) { ctx.check(); }
+                try { self.commitTransaction(); return null; }
+                catch (e: MongoError) {
+                    if (Time.monotonicMs() >= until) { throw e; }
+                    if (e.hasLabel("UnknownTransactionCommitResult") && e.code != 50) { continue; }
+                    if (e.hasLabel("TransientTransactionError")) { return e; }
+                    throw e;
+                }
+            }
+            return null;
+        }
+        private static fn labelled(e: Exception, label: string) -> bool { return e is MongoError && (e as MongoError).hasLabel(label); }
+        private fn writeConcern() -> WriteConcern { let w = self.options.writeConcern; return w == null ? self.client.options.writeConcern : w; }
+        private fn end(body: BsonDocument, name: string) -> BsonDocument {
+            let k = new MongoCall("admin", body, name, null);
+            k.session = self;
+            k.write = true;
+            k.retry = true;
+            k.ending = true;
+            return self.client.__exec(k);
+        }
+        // A commit that is sent again waits for a majority, so that the answer cannot be undone.
+        static fn __firmer(body: BsonDocument) {
+            let w = body.getDocument("writeConcern");
+            if (w == null) { w = new BsonDocument(); }
+            w.set("w", "majority");
+            if (!w.has("wtimeout")) { w.set("wtimeout", 10000); }
+            body.set("writeConcern", w);
+        }
+        private fn check() { if (!self.open) { throw new StateError("the MongoDB session is closed"); } }
+
+        // ── for the client ───────────────────────────────────────────────────────
+        fn __check(client: MongoClient) {
+            self.check();
+            if (!(%{ client == self->client %} as bool)) { throw new ValueError("the session belongs to another MongoDB client"); }
+        }
+        fn __context() -> Context { return self.ctx; }
+        fn __inner() -> MongoServerSession { return self.inner; }
+        fn __pin() -> string { return self.pin; }
+        // The number of the transaction that is open (0: none).
+        fn __open() -> long { return self.inTransaction() ? self.inner.number : 0; }
+        // Adds what makes a command a part of the transaction, or (`ending`) its end.
+        fn __dress(b: BsonDocument, ending: bool, address: string, mongos: bool) {
+            b.__append("txnNumber", new BsonLong(self.inner.number));
+            if (!ending && self.state == 1) {
+                b.__append("startTransaction", true);
+                let level = self.options.readConcern == "" ? self.client.options.readConcern : self.options.readConcern;
+                let d = new BsonDocument();
+                if (level != "") { d.set("level", level); }
+                if (self.causalConsistency && self.operationTime != null) { d.set("afterClusterTime", self.operationTime); }
+                b.remove("readConcern");
+                if (!d.isEmpty()) { b.__append("readConcern", d); }
+                self.state = 2;
+                if (mongos) { self.pin = address; }
+            }
+            b.__append("autocommit", false);
+            if (ending && self.token != null) { b.set("recoveryToken", self.token); }
+        }
+        // Reads outside of a transaction that are to see what came before.
+        fn __after(b: BsonDocument) {
+            if (!self.causalConsistency || self.operationTime == null) { return; }
+            let d = b.getDocument("readConcern");
+            b.set("readConcern", (d == null ? new BsonDocument() : d).set("afterClusterTime", self.operationTime));
+        }
+        // Takes note of an answer.
+        fn __heard(r: BsonDocument) {
+            let t = r.get("operationTime");
+            if (t is BsonTimestamp) { self.advanceOperationTime(t as BsonTimestamp); }
+            let token = self.pin == "" ? null : r.__inner("recoveryToken", 3);
+            if (token != null) { self.token = token.copy(); }
+        }
+        // The mongos that has the transaction failed.
+        fn __unpin() { self.pin = ""; }
+    }
+}
