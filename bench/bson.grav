@@ -1,0 +1,63 @@
+// What BSON costs, with no server: building documents, encoding, decoding, reading fields.
+//
+//   grav bench/bson.grav -O2 -b -o /var/tmp/bson-bench && /var/tmp/bson-bench
+//
+// Each time is the best of 5 rounds (or of as many as the first argument says). With a second
+// argument only the parts whose name holds it are run.
+import "std"
+import "../src/db.grav"
+use db.*
+
+class Bench {
+    static rounds: int = 5
+    static only: string = ""
+    static fn time(what: string, body: fn()) {
+        if (!Str.contains(what, Bench.only)) { return }
+        let least = 1e9
+        for (_r in 0..Bench.rounds) {
+            let t = Time.monotonicNs()
+            body()
+            least = Math.min(least, (Time.monotonicNs() - t) as float / 1e6)
+        }
+        print(Str.padRight(what, 34, " ") + Format.fixed(least, 2) + " ms")
+    }
+}
+
+fn person(i: int) -> BsonDocument {
+    return bson("_id", i, "name", "user ${i}", "email", "user${i}@example.com", "age", i % 90, "score", i * 0.5, "active", i % 2 == 0,
+                "tags", bsonArray("a", "b", "c"), "address", bson("city", "Nairobi", "zip", i % 1000))
+}
+
+fn main(args: Array<string>) {
+    if (!args.isEmpty()) { Bench.rounds = Format.toInt(args[0]) }
+    if (args.size() > 1) { Bench.only = args[1] }
+    let n = 100000
+    let id = new ObjectId()
+    let now = DateTime.fromUnix(1709112615, 250000)
+    let numbers = new Array<any>()
+    for (i in 0..1000) { numbers.push(i) }
+    let one = person(7).set("owner", id).set("at", now)
+    let bytes = Bson.encode(one)
+    let text = one.toText()
+    let wide = new BsonDocument()
+    for (i in 0..200) { wide.set("field${i}", i) }
+
+    Bench.time("build a person, 100,000", fn() { for (i in 0..n) { person(i) } })
+    Bench.time("build ids and dates, 100,000", fn() { for (_i in 0..n) { bson("_id", id, "at", now) } })
+    Bench.time("build array of 1,000, 500", fn() { for (_i in 0..500) { bson("n", numbers) } })
+    Bench.time("build 200 fields, 1,000", fn() { for (_i in 0..1000) { let d = new BsonDocument(); for (j in 0..200) { d.set("f${j}", j) } } })
+    Bench.time("encode, 100,000", fn() { for (_i in 0..n) { Bson.encode(one) } })
+    Bench.time("decode, 100,000", fn() { for (_i in 0..n) { Bson.decode(bytes) } })
+    Bench.time("get four fields, 100,000", fn() {
+        let sum = 0 as long
+        for (_i in 0..n) { sum += one.getInt("age") + one.getString("email").length + (one.getFloat("score") as long) + (one.getBool("active") ? 1 : 0) }
+        assert(sum > 0, "nothing")
+    })
+    Bench.time("get id and date, 100,000", fn() { for (_i in 0..n) { one.getObjectId("owner"); one.getDateTime("at") } })
+    Bench.time("walk every field, 100,000", fn() { let c = 0; for (_i in 0..n) { for ((k, v) in one) { c += v == null ? 0 : k.length } } assert(c > 0, "nothing") })
+    Bench.time("get array of 3, 100,000", fn() { for (_i in 0..n) { one.getArray("tags") } })
+    Bench.time("get from 200 fields, 100,000", fn() { for (_i in 0..n) { wide.getInt("field150") } })
+    Bench.time("to Extended JSON, 20,000", fn() { for (_i in 0..20000) { one.toText() } })
+    Bench.time("parse Extended JSON, 20,000", fn() { for (_i in 0..20000) { Bson.parse(text) } })
+    print(Str.padRight("peak memory", 34, " ") + Format.fixed(Process.peakMemoryUsage() as float / 1048576.0, 1) + " MiB")
+}

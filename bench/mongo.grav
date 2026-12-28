@@ -27,8 +27,7 @@ fn best(rounds: int, before: fn(), body: fn()) -> float {
     return least
 }
 
-fn main() {
-    let args = Process.args()
+fn main(args: Array<string>) {
     let rounds = args.isEmpty() ? 5 : Format.toInt(args[0])
     let client = MongoClient.open(env("GRAV_DB_MONGO") == "" ? "mongodb://localhost" : env("GRAV_DB_MONGO"))
     let db = client.database("gravdb_bench")
