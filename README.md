@@ -5,7 +5,8 @@ prepared statements with `?` placeholders, results, transactions with
 savepoints, batched inserts, and a connection pool for threads. The drivers
 are **SQLite**, **MySQL/MariaDB** and **PostgreSQL**, behind the same API, so
 code written against one moves to the others. It is the base for an ORM: rows fill
-objects through Grav's reflection (`reflect(User).fields()`).
+objects through Grav's reflection (`reflect(User).fields()`). **MongoDB** has an API
+of its own, for documents rather than rows: see [MongoDB](#mongodb).
 
 ## Install
 
@@ -53,7 +54,7 @@ SQLite needs the system's `libsqlite3`, MySQL a client library (`libmariadb`,
 as in Debian's `libmariadb3`, or `libmysqlclient`) and PostgreSQL `libpq`
 (`libpq5`). Each is loaded when the first connection is made;
 `Sqlite.available()`, `MySql.available()` and `Postgres.available()` say
-whether it could be.
+whether it could be. MongoDB needs no library: grav-db speaks its protocol itself.
 
 ## The API
 
@@ -230,6 +231,304 @@ query returned, and the batch size of `executeMany`. A statement that fails mark
 its span failed, with the database's error code. Untraced statements cost about
 3 ns more than before.
 
+## MongoDB
+
+```typescript
+let client = MongoClient.open("mongodb://app:secret@localhost/shop?authSource=admin")
+let users = client.database("shop").collection("users")
+let id = users.insertOne(bson("email", "ada@example.com", "age", 36))
+for (u in users.find(bson("age", bson("$gt", 18)), sort: bson("age", -1), limit: 10)) {
+    print(u.getString("email") + " " + "${u.getInt("age")}")
+}
+users.updateOne(bson("_id", id), bson("$inc", bson("age", 1)))
+```
+
+It works with MongoDB 3.6 and later, and is tested against 8.0. A whole program is in
+[`examples/mongo.grav`](examples/mongo.grav).
+
+**Connecting.** `MongoClient.open(uri)` takes
+`mongodb://user:password@host1:27017,host2/database?option=value&...` (or
+[`mongodb+srv://`](#mongodbsrv)) and uses the first host that answers; when that is a member of a
+[replica set](#replica-sets), the others are found through it. Escape any of `:/?#[]@%` in the user and password as `%XX`; an IPv6
+address goes in brackets, and a Unix socket is its path escaped (`%2Ftmp%2Fmongodb-27017.sock`).
+The options it knows are `authSource`, `authMechanism` and
+`authMechanismProperties` ([below](#signing-in)), `tls`, `tlsCAFile`, `tlsCertificateKeyFile`,
+`tlsCertificateKeyFilePassword`, `tlsInsecure`, `tlsAllowInvalidCertificates`, `compressors`,
+`zlibCompressionLevel` ([below](#compression)), `connectTimeoutMS` (10 s unless given), `socketTimeoutMS`,
+`maxPoolSize` (100), `waitQueueTimeoutMS`, `w`, `wtimeoutMS`, `journal`, `readPreference`,
+`readPreferenceTags`, `maxStalenessSeconds`, `readConcernLevel`, `replicaSet`,
+`directConnection`, `serverSelectionTimeoutMS` (30 s), `heartbeatFrequencyMS` (10 s),
+`localThresholdMS` (15), `retryWrites`, `retryReads` (both on), `srvServiceName`, `srvMaxHosts` and
+`appName`. `MongoClient.connect(options)` takes a `MongoOptions`
+instead; its `ignored` lists the options of a URI that did nothing.
+
+**Documents.** `bson("name", value, ...)` makes a `BsonDocument`, `bsonArray(...)` an array for
+one. A document keeps the order of its fields and is a value: putting it in another copies it.
+It has `get(name)` or `doc[name]` (an `any`), `path("address.city")`, `getString`, `getInt` (a
+`long`), `getFloat`, `getBool`, `getBytes`, `getDateTime`, `getDecimal`, `getObjectId`,
+`getDocument`, `getArray`, `typeOf`, `has`, `isNull`, `set`, `remove`, `keys` and `toMap`, and
+`for ((name, value) in doc)` walks it.
+
+| BSON | In Grav |
+|------|---------|
+| double, string, bool, null | `float`, `string`, `bool`, `null` |
+| int32, int64 | `long` (goes in as an int32 when it fits; `setLong` or `BsonLong` for an int64) |
+| document, array | `BsonDocument`, `Array<any>` (a `HashMap` or `JsonValue` goes in too) |
+| UTC datetime | `DateTime` (to the millisecond) |
+| ObjectId | `ObjectId` (`new ObjectId()`, `ObjectId.parse(hex)`, `timestamp()`) |
+| binary | `Bytes`; `BsonBinary` for a subtype other than 0 (`BsonBinary.uuid(text)`) |
+| decimal128 | `Decimal128`, exact (`toDecimal()`; a `Decimal` goes in) |
+| regex, timestamp, JavaScript | `BsonRegex`, `BsonTimestamp`, `BsonCode` |
+| min key, max key | `BsonMinKey`, `BsonMaxKey` |
+
+`Bson.encode(doc)` and `Bson.decode(bytes)` go to and from BSON, `Bson.parse(text)`,
+`doc.toText(canonical)` and `doc.toJson(canonical)` to and from Extended JSON v2 (relaxed unless
+canonical, which keeps every type). Decoding checks everything (lengths, UTF-8, nesting to 200)
+and throws a `ValueError` for what is wrong; so it does for a string with a NUL inside, which
+BSON allows and Grav's strings cannot hold.
+
+**A collection** has:
+
+| Call | Gives |
+|------|-------|
+| `insertOne(doc)` | its `_id` (a new `ObjectId` unless it has one) |
+| `insertMany(docs, ordered: true)` | their `_id`s; in as few messages as the server allows |
+| `find(filter, projection:, sort:, skip:, limit:, batchSize:, maxTimeMs:)` | a `MongoCursor` |
+| `findOne(filter, ...)`, `findById(id)` | a document or `null` |
+| `updateOne`, `updateMany(filter, change, upsert: false)` | `matched`, `modified`, `upsertedId` |
+| `replaceOne(filter, doc, upsert: false)` | the same |
+| `deleteOne(filter)`, `deleteMany(filter)` | how many it deleted |
+| `bulkWrite(writes, ordered: true)` | a `MongoBulkResult`: see [bulkWrite](#bulkwrite) |
+| `findOneAndUpdate`, `findOneAndReplace(filter, change, returnNew: false)`, `findOneAndDelete(filter)` | the document, or `null`: see [below](#finding-and-changing-at-once) |
+| `countDocuments(filter)`, `estimatedCount()` | a count |
+| `distinct(field, filter)` | an `Array<any>` |
+| `aggregate(stages, batchSize:)` | a `MongoCursor` |
+| `watch(stages, options:, maxAwaitMs:)` | a `MongoChangeStream`: see [change streams](#change-streams) |
+| `createIndex(keys, unique: false, name:)` | the index's name |
+| `listIndexes()`, `drop()` | |
+| `dropIndex(which)` | the index by its name, `dropIndex("age_1")`, or by its keys, `dropIndex(bson("age", 1))` |
+
+A filter of `null` is every document. What has no argument here goes in `options`, whose fields
+are added to the command as they are: `options: bson("hint", "age_1")`. Every call takes a
+`session:`. A database has
+`collection(name)`, `createCollection`, `listCollections`, `collectionNames`, `aggregate`, `drop`
+and `runCommand(bson("collStats", "users"))` for any command at all (it goes to the primary unless
+given a `readPreference:`, and is sent once); a client has `database(name)`, `listDatabases`,
+`databaseNames`, `ping`, `serverVersion`, `startSession` and `servers()` (what each server is now).
+
+**A cursor** is walked with `for`, or `hasNext()` and `next()`, `first()`, `toArray()` and
+`each(f)`. It holds one batch at a time, asks for the next when it needs it, and is closed on the
+server when it is dropped before its end.
+
+**Write concern, read preference, read concern** come from the URI, or for one collection or
+database from `withWriteConcern(new WriteConcern("majority", timeoutMs: 500))`,
+`withReadPreference(new ReadPreference("secondaryPreferred"))` and `withReadConcern("majority")`.
+With `w: 0` nothing is waited for, and counts are -1.
+
+**Errors** are `MongoError`s, which are `DbError`s: the server's message, `code` and `codeName`,
+`isDuplicateKey()` for 11000, `writeErrors` (`index`, `code`, `message`, `details` of each write that
+failed), `writeConcernError` (the write was made but not confirmed as asked), `inserted` for
+an `insertMany` that stopped, and the server's whole answer in `response`. A connection that fails
+gives one too (`isNetwork()`; 6, 89, 9001 or 17): the command may have run then. `hasLabel(name)`
+tells the labels that the server or the driver gave it.
+
+**Trying again.** A write of one statement (`insertOne`, `insertMany`, `updateOne`, `replaceOne`,
+`deleteOne`, `findOneAnd...`, and a `bulkWrite` command without an `updateMany` or `deleteMany`) is sent a second
+time when the connection fails or the server stops being the primary. It carries a number by which
+the server knows it, so it is never made twice. That needs a replica set or `mongos`: a
+server alone cannot do it, and there the error is thrown. Reads are sent a second time everywhere (not the
+later batches of a cursor). `retryWrites=false` and `retryReads=false` turn it off.
+
+**Threads** share one client. It has its own pool for each server: each command borrows a
+connection, opening one when none is free, and waits when `maxPoolSize` are out. `client.close()`
+closes them.
+
+### Signing in
+
+A user and password in the URI sign in with SCRAM (SCRAM-SHA-256 or SCRAM-SHA-1, the better one the
+user has). `authMechanism` asks for another way:
+
+| `authMechanism` | Who signs in |
+|---|---|
+| `SCRAM-SHA-256`, `SCRAM-SHA-1` | the user and password, that way only |
+| `MONGODB-X509` | the subject of the [client certificate](#client-certificates); no user or password |
+| `MONGODB-AWS` | an AWS access key: the user is its id and the password its secret, and a temporary one's token goes in `authMechanismProperties=AWS_SESSION_TOKEN:...` |
+| `MONGODB-OIDC` | whoever the access token names that `MongoOptions.oidcToken` gives |
+| `PLAIN` | the user and password as they are (LDAP): use it over TLS only |
+
+Without a user, `MONGODB-AWS` takes `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN` from the environment, or asks `MongoOptions.awsCredentials` for each new
+connection. The two functions are set on the options:
+
+```typescript
+let o = MongoOptions.parse("mongodb+srv://cluster.example.com/shop?authMechanism=MONGODB-OIDC")
+o.oidcToken = fn() -> string { return new File("/var/run/secrets/token").read() }
+let client = MongoClient.connect(o)
+```
+
+A token is used for all connections until the server refuses it, and then asked for again. Threads
+may call either function at the same time.
+
+### Client certificates
+
+`tlsCertificateKeyFile` is a PEM file with the client's certificate and its private key (and any
+certificates between it and its authority); `tlsCertificateKeyFilePassword` opens an encrypted key:
+
+```typescript
+MongoClient.open("mongodb://db.example.com/shop?tls=true&tlsCAFile=/etc/ca.pem" +
+                 "&tlsCertificateKeyFile=/etc/me.pem&authMechanism=MONGODB-X509")
+```
+
+A server may want a certificate without signing in by it: then leave `authMechanism` out. To add one to
+a `TlsContext` of your own, call `MongoAuth.showCertificate(ctx, path, password)`.
+
+### Compression
+
+`compressors=zstd,snappy,zlib` compresses messages both ways, with the first of these that the server
+has too; without it nothing is compressed. It costs time on both sides, so it is for slow or metered
+networks, not for a server next door: there 20,000 `findOne`s took a quarter longer with snappy, and
+about 60% to 80% longer with zstd and zlib (one run each). `zlibCompressionLevel` is 0 to 9. snappy is always there;
+zstd and zlib need the system's `libzstd` and `libz`, and are passed over without them. Messages that sign in or carry a
+user's password are never compressed.
+
+### Change streams
+
+```typescript
+for (change in orders.watch([bson("$match", bson("operationType", "insert"))])) {
+    print("a new order: " + change.getDocument("fullDocument").toString())
+}
+```
+
+`watch` tells of every change from now on, to a collection, a database (`database.watch()`) or all of
+them (`client.watch()`). It needs a replica set or `mongos`. `hasNext()` and `next()` wait for the next
+change; `tryNext()` gives `null` when none comes within `maxAwaitMs` (a second unless given). The stages
+pick and shape the changes, but must keep their `_id`. `options:` are those of `$changeStream`:
+`bson("fullDocument", "updateLookup")` gives the whole document for updates too.
+
+When the connection fails or another server becomes the primary, the stream goes on by itself after
+the last change it gave: none is lost and none comes twice. After five failures in a row it
+throws. To go on after the *program* has stopped, keep `resumeToken()` and start from it:
+
+```typescript
+let stream = orders.watch(options: bson("startAfter", saved))
+while (stream.hasNext()) {
+    handle(stream.next())
+    save(stream.resumeToken())
+}
+```
+
+The server can do that for as long as its oplog reaches back. `startAtOperationTime` starts from a
+`BsonTimestamp`. A stream ends after an `invalidate` change (its collection was dropped); `close()` it when done
+with it before that. `within(ctx)` bounds the waiting. A stream is for one thread at a time.
+
+### Transactions
+
+```typescript
+let s = client.startSession()
+s.withTransaction(fn() {
+    accounts.updateOne(bson("_id", "ada"), bson("$inc", bson("n", -5)), session: s)
+    accounts.updateOne(bson("_id", "bob"), bson("$inc", bson("n", 5)), session: s)
+})
+s.close()
+```
+
+`withTransaction` commits when the function returns and aborts when it throws. When the server says
+that the failure was only bad luck (`TransientTransactionError`: another transaction was in the way, a
+new primary was elected) it runs the function again from the start, and when it is not known whether
+the commit was made (`UnknownTransactionCommitResult`) it commits again, for up to 120 s. So the
+function should do nothing outside of the transaction that must not happen twice, and every
+operation in it needs the `session:`: one without is not a part of the transaction.
+
+`startTransaction()`, `commitTransaction()` and `abortTransaction()` do it by hand; a commit whose
+error has the label `UnknownTransactionCommitResult` can be called again safely. A
+`MongoTransactionOptions(readConcern: "snapshot", writeConcern: WriteConcern.majority(), maxCommitTimeMs: 5000)`
+goes to `startTransaction`, `withTransaction` or, for all of a session's, `startSession(transactions:)`. In a
+transaction the concerns are its own, not the collection's, and reads go to the primary.
+Transactions need a replica set (one member is enough) or `mongos`; a server alone refuses them.
+
+### Sessions
+
+`client.startSession()` gives a `MongoSession`, for one thread at a time. Besides transactions it makes
+operations *causally consistent*: a read in it sees the writes made in it before, also when a
+secondary answers. `startSession(causalConsistency: false)` turns that off, and
+`other.advanceOperationTime(s.operationTime)` makes another session see what `s` had seen. Close it when
+done (one that is dropped is closed too, and its transaction aborted).
+
+### Replica sets
+
+Name any of the members, or several: the client finds the others and follows the set.
+Writes go to the primary, wherever that is. Reads go where the read preference says: `primary`,
+`primaryPreferred`, `secondary`, `secondaryPreferred` or `nearest`, with tags and `maxStalenessSeconds`, and
+turns are taken among the members that are at most `localThresholdMS` slower than the quickest.
+
+When the primary steps down or crashes, operations wait for the new one, `serverSelectionTimeoutMS` at most
+(then it is a `MongoError` with code 133), and those that can be are tried again: a
+program that writes with `w=majority` through an election loses nothing and sees no error. While the client
+is in use its members are asked every `heartbeatFrequencyMS` how they are, by short-lived threads; an
+idle client asks nothing.
+
+The members are reached by the names in the set's own configuration. Where those mean nothing (a
+tunnel, a container's port), `directConnection=true` stays with the one server that was named.
+
+### mongodb+srv
+
+`mongodb+srv://user:password@cluster.example.com/shop` names a cluster: its servers are in the DNS SRV
+records of `_mongodb._tcp.cluster.example.com`, and `authSource` and `replicaSet` may be in its TXT record (the
+URI's own go first). TLS is on unless the URI says `tls=false`. A server outside of the name's domain
+(`example.com` here) is refused, since whoever can forge DNS could send the client anywhere.
+`srvMaxHosts` uses only that many of them, chosen at random, and `srvServiceName` asks for another service.
+
+The system's name servers are asked. For others, set `dns` on a `MongoOptions` before
+`MongoClient.connect`: `o.dns = new DnsResolver(["10.0.0.2"])`. DNS is asked once, on connecting: servers that are
+added to the records of a sharded cluster later are not noticed.
+
+### bulkWrite
+
+```typescript
+let r = users.bulkWrite([
+    MongoWrite.insertOne(bson("_id", 1, "n", 1)),
+    MongoWrite.updateOne(bson("_id", 2), bson("$inc", bson("n", 1)), upsert: true),
+    MongoWrite.deleteMany(bson("old", true)),
+])
+print("${r.inserted} in, ${r.modified} changed, ${r.deleted} out")
+```
+
+There are `insertOne`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne` and `deleteMany`, taking what the
+collection's own do. Neighbours of a kind go in one command, split at the server's limits. With
+`ordered: false` all of a kind go together, in any order, and a failure does not stop the others. The
+result also has `matched`, `upserted`, `insertedIds` and `upsertedIds` (by the write's index). When writes
+fail, the `MongoError` has `writeErrors`, with their indexes in the array, and what was done in `bulk`.
+
+### Finding and changing at once
+
+`findOneAndUpdate(filter, change)`, `findOneAndReplace(filter, doc)` and `findOneAndDelete(filter)` give the
+document as it was before, or with `returnNew: true` as it is after; `null` when none matched. They
+take `sort:` (which of those that match), `projection:` and `upsert:`. Nothing comes between the
+finding and the changing, so it is the way to take a job from a queue or a number from a counter:
+
+```typescript
+let job = jobs.findOneAndUpdate(bson("state", "new"), bson("$set", bson("state", "taken")), sort: bson("at", 1))
+```
+
+### Deadlines and tracing
+
+`users.within(ctx)` (or a database's) is the collection with its operations bounded by a `Context`: they throw its
+`TimeoutError` or `CancelledError` when it ends, whether they were waiting for a connection, a primary or
+an answer, and the server is told the time that is left (`maxTimeMS`). `withTransaction(body, ctx: ctx)`
+bounds a whole transaction, its retries included. Making a new connection stops at the deadline, but
+not at once when it is cancelled. An operation that is cut short closes its connection.
+
+Inside a span of `Tracer.global()` each command is a client span named by it and its collection
+(`find users`), with `db.system.name`, `db.namespace`, `db.collection.name`, `db.operation.name`, the server, the
+size of a batch and the rows returned. Filters and documents are not recorded; an error's message is, and
+for a duplicate key that holds the key's value.
+
+### What it does not do
+
+Kerberos sign-in (`GSSAPI`), AWS credentials from an ECS or EC2 machine's own service (give them through
+`awsCredentials`), snapshot sessions outside of transactions, client-side encryption, `loadBalanced`,
+`proxyHost` and `tlsAllowInvalidHostnames`: a URI that asks for one of these is refused.
+
 ## Speed and memory
 
 On a 4-core laptop (i5-8350U), against Python's fastest C-based clients doing
@@ -281,6 +580,26 @@ size; in brackets, the same program that only opens the connection):
 
 so the rows take 13–14 MiB in grav-db and 22–29 MiB in Python.
 
+MongoDB 8.0 (Python's `pymongo` 4.20 with its C extensions), over TCP on the same machine, a
+4-core i7-1185G7 that was busy with other builds; best of five rounds, the two taking turns:
+
+| | grav-db | Python |
+|---|---|---|
+| 20,000 `insertOne` | 1.75 s | 4.07 s |
+| `insertMany` of 100,000 documents | 0.63 s | 0.80 s |
+| `find` of all 100,000, 1,000 to a batch | 0.11 s | 0.26 s |
+| 20,000 `findOne` by `_id` | 1.58 s | 4.54 s |
+| client CPU, all of it | 1.2 s | 6.7 s |
+| peak memory | 69 MiB | 180 MiB |
+| 2,000 transactions of 5 `insertOne` each (replica set of one) | 5.22 s | 7.52 s |
+| client CPU, the transactions | 0.4 s | 2.6 s |
+| peak memory, the transactions | 15 MiB | 57 MiB |
+
+The documents have 8 fields, one an array and one a document. [`bench/mongo.grav`](bench/mongo.grav)
+and [`bench/mongo.py`](bench/mongo.py) are the programs. A document is its BSON, so reading one is
+checking it once and copying it, and a field is decoded when it is asked for; a command goes out in
+one write.
+
 A result keeps its values in one array, row after row (a `Row` is a view of its
 part), each row is filled in C, and arguments are bound in C. SQLite's
 `each()` streams rows in constant memory; MySQL reads rows straight off the
@@ -294,9 +613,14 @@ faster.
 grav test tests/sqlite.grav
 GRAV_DB_MYSQL='mysql://user:password@localhost/grav_test' grav test tests/mysql.grav
 GRAV_DB_POSTGRES='postgresql://user:password@localhost/grav_test' grav test tests/postgres.grav
+grav test tests/mongo.grav
 ```
 
-They cover values in and out, NULLs and blobs, errors, transactions and
+The MongoDB tests start `mongod`s of their own (with `mongosh` for the ones that sign in), on free
+ports of 127.0.0.1 with their files in `/var/tmp/gravdbg`, and stop them at the end; without those
+programs only BSON, URIs and the tests with a fake server run. The tests of client certificates and of
+`mongodb+srv` also need `openssl`, and the latter `dnsmasq` as its name server. Signing in with
+`MONGODB-AWS`, `MONGODB-OIDC` and `PLAIN` is tested against a fake server only. The others cover values in and out, NULLs and blobs, errors, transactions and
 savepoints, the statement cache, streaming, a pool shared by threads, and rows
 into objects through reflection, and `executeMany`. The server tests make and
 drop their own `gdb_*` tables in the database the URL names. Without
