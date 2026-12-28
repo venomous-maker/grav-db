@@ -26,6 +26,8 @@ import "mongo_session.grav"
 import "mongo_bulk.grav"
 import "mongo_compress.grav"
 import "mongo_auth.grav"
+import "mongo_kerberos.grav"
+import "mongo_crypt.grav"
 import "mongo_stream.grav"
 
 namespace db {
@@ -90,6 +92,8 @@ namespace db {
         private labels: Array<string> = null      // those given on this side
         // Whether there was no server to send the command to.
         public __unselected: bool = false
+        // The service behind a load balancer whose connection failed while it was being made ("": not known).
+        public __service: string = ""
         constructor(m: string, code: int, codeName: string, command: string) {
             super(m, code, command);
             self.codeName = codeName;
@@ -213,8 +217,8 @@ namespace db {
         public authSource: string = ""
         // "SCRAM-SHA-256", "SCRAM-SHA-1", or "" for the better of these that the server has for the user; or
         // "MONGODB-X509" (the client certificate), "MONGODB-AWS" (user and password are an access key and its
-        // secret, or see awsCredentials), "MONGODB-OIDC" (see oidcToken) or "PLAIN" (LDAP; it sends the
-        // password as it is, so use it with TLS only).
+        // secret, or see awsCredentials), "MONGODB-OIDC" (see oidcToken), "GSSAPI" (Kerberos; see MongoKerberos) or
+        // "PLAIN" (LDAP; it sends the password as it is, so use it with TLS only).
         public authMechanism: string = ""
         // Of MONGODB-AWS: the session token that goes with a temporary access key.
         public awsSessionToken: string = ""
@@ -224,6 +228,13 @@ namespace db {
         // Of MONGODB-OIDC: gives an access token; asked again when the server takes the last one no more. Threads
         // may call it at the same time.
         public oidcToken: fn() -> string = null
+        // Of GSSAPI: the server's service name, its realm ("": as Kerberos is set up), and its host's name when that is not
+        // the one connected to; and whether DNS is asked for that name's proper form: "none", "forward" (its CNAME) or
+        // "forwardAndReverse" (the name of its address).
+        public kerberosServiceName: string = "mongodb"
+        public kerberosServiceRealm: string = ""
+        public kerberosServiceHost: string = ""
+        public kerberosCanonicalize: string = "none"
         public tls: bool = false
         // Accepts any certificate: encrypted, but anyone may be at the other end.
         public tlsInsecure: bool = false
@@ -253,6 +264,10 @@ namespace db {
         // Talks to the one server named and no other, also when it is a member of a replica set,
         // and reads from it even when it is a secondary.
         public directConnection: bool = false
+        // The one host named is a load balancer with mongos servers behind it: each new connection may be to
+        // another of them, so a cursor or a transaction keeps the connection it began on until it ends.
+        public loadBalanced: bool = false
+        private balanceSaid: bool = false         // (by the URI: that goes before DNS)
         // How long an operation waits for a server that will do (while a new primary is elected), in ms.
         public serverSelectionTimeoutMs: int = 30000
         // How often the members of a replica set are asked how they are, while the client is in use, in ms.
@@ -325,8 +340,8 @@ namespace db {
             for (label in Str.split(name, ".")) { if (label == "" || label.length > 63) { throw new ValueError("the mongodb+srv:// URI has a bad name: '" + name + "'"); } }
             return name;
         }
-        // Asks DNS for the servers of a mongodb+srv:// URI, and for the options kept there (authSource and
-        // replicaSet; the URI's own go before them). MongoClient.open does this. A MongoError when DNS cannot be
+        // Asks DNS for the servers of a mongodb+srv:// URI, and for the options kept there (authSource, replicaSet and
+        // loadBalanced; the URI's own go before them). MongoClient.open does this. A MongoError when DNS cannot be
         // asked, a ValueError when what it says is not allowed.
         fn resolve() {
             let name = self.srvHost;
@@ -361,8 +376,8 @@ namespace db {
                     switch (Str.lower(part[..eq])) {
                         case "authsource": { if (self.authSource == "") { self.authSource = v; } }
                         case "replicaset": { if (self.replicaSet == "") { self.replicaSet = v; } }
-                        case "loadbalanced": { if (MongoOptions.yes("loadBalanced", v)) { throw new ValueError("the TXT record of " + name + " asks for loadBalanced, which is not supported"); } }
-                        default: throw new ValueError("the TXT record of " + name + " has an option other than authSource and replicaSet: " + part[..eq])
+                        case "loadbalanced": { let on = MongoOptions.yes("loadBalanced", v); if (!self.balanceSaid) { self.loadBalanced = on; } }
+                        default: throw new ValueError("the TXT record of " + name + " has an option other than authSource, replicaSet and loadBalanced: " + part[..eq])
                     }
                 }
             }
@@ -423,6 +438,7 @@ namespace db {
             let mode = "primary";
             let tags = new Array<BsonDocument>();
             let stale = -1 as long;
+            let props = new HashMap<string, string>();
             for (part in Str.split(query, "&")) {
                 if (part == "") { continue; }
                 let eq = Str.indexOf(part, "=");
@@ -432,16 +448,14 @@ namespace db {
                 switch (Str.lower(name)) {
                     case "authsource": self.authSource = v
                     case "authmechanism": {
-                        if (!MongoAuth.knows(v)) { throw new ValueError("authMechanism " + v + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC and PLAIN are"); }
+                        if (!MongoAuth.knows(v)) { throw new ValueError("authMechanism " + v + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC, GSSAPI and PLAIN are"); }
                         self.authMechanism = v;
                     }
                     case "authmechanismproperties": {
                         for (pair in Str.split(v, ",")) {
                             let c = Str.indexOf(pair, ":");
                             if (c < 1) { throw new ValueError("the MongoDB URI's authMechanismProperties are NAME:value"); }
-                            // (others are Kerberos's, or name a place to get an OIDC token: oidcToken does that)
-                            if (Str.upper(pair[..c]) != "AWS_SESSION_TOKEN") { throw new ValueError("the MongoDB URI's authMechanismProperties has " + pair[..c] + ", which is not supported: AWS_SESSION_TOKEN is"); }
-                            self.awsSessionToken = pair[c + 1..];
+                            props.put(Str.upper(pair[..c]), pair[c + 1..]);
                         }
                     }
                     case "compressors": {
@@ -497,16 +511,33 @@ namespace db {
                     // (ignoring these would connect otherwise than was asked for)
                     case "tlsallowinvalidhostnames", "proxyhost":
                         throw new ValueError("the MongoDB URI's " + name + " is not supported")
-                    case "loadbalanced": { if (MongoOptions.yes(name, v)) { throw new ValueError("the MongoDB URI's loadBalanced is not supported"); } }
+                    case "loadbalanced": { self.loadBalanced = MongoOptions.yes(name, v); self.balanceSaid = true; }
                     default: self.ignored.push(name)
                 }
             }
             if (self.directConnection && srv) { throw new ValueError("directConnection does not go with mongodb+srv://"); }
             if (self.srvMaxHosts > 0 && self.replicaSet != "") { throw new ValueError("srvMaxHosts does not go with a replica set"); }
             if (self.directConnection && self.hosts.size() > 1) { throw new ValueError("directConnection takes one host, not ${self.hosts.size()}"); }
+            self.__checkBalanced();
+            for ((k, v) in props) {
+                if (k == "AWS_SESSION_TOKEN") { self.awsSessionToken = v; continue; }
+                // (others name a place to get an OIDC token: oidcToken does that)
+                if (self.authMechanism != "GSSAPI" || !MongoKerberos.__property(self, k, v)) {
+                    throw new ValueError("the MongoDB URI's authMechanismProperties has " + k + ", which is not supported: AWS_SESSION_TOKEN is, and with GSSAPI, SERVICE_NAME, SERVICE_REALM, SERVICE_HOST and CANONICALIZE_HOST_NAME");
+                }
+            }
             if (!Str.contains(self.authMechanism, "OIDC")) { MongoAuth.check(self); }      // (that needs what a URI cannot say)
             self.writeConcern = new WriteConcern(w, journal, wait);
             self.readPreference = new ReadPreference(mode, tags, stale);
+        }
+        // Throws a ValueError when loadBalanced does not go with the rest.
+        fn __checkBalanced() {
+            if (!self.loadBalanced) { return; }
+            let n = self.hosts.size();
+            if (n > 1) { throw new ValueError("loadBalanced takes one host, the load balancer, not ${n}"); }
+            if (self.replicaSet != "") { throw new ValueError("loadBalanced does not go with a replica set"); }
+            if (self.directConnection) { throw new ValueError("loadBalanced does not go with directConnection"); }
+            if (self.srvMaxHosts > 0) { throw new ValueError("loadBalanced does not go with srvMaxHosts"); }
         }
         fn __authSource() -> string {
             if (self.authSource == "" && MongoAuth.outside(self.authMechanism) && (self.authMechanism != "PLAIN" || self.database == "")) { return "$external"; }
@@ -519,17 +550,7 @@ namespace db {
     class MongoScram {
         // Hi(): PBKDF2 with the HMAC of `hash`, one block of it.
         static fn derive(hash: string, password: string, salt: Bytes, rounds: int) -> Bytes {
-            let key = Bytes.fromString(password);
-            let u = Crypto.hmac(hash, key, salt.copy().appendUint(1, 4));
-            let out = u.copy();
-            let n = out.size();
-            for (_i in 1..rounds) {
-                u = Crypto.hmac(hash, key, u);
-                let a = out.rawData();
-                let b = u.rawData();
-                %{ for (int grav_i = 0; grav_i < n; grav_i++) a[grav_i] ^= b[grav_i]; %};
-            }
-            return out;
+            return Crypto.pbkdf2(hash, Bytes.fromString(password), salt, rounds, hash == "sha1" ? 20 : 32);
         }
         // The password as RFC 4013 (SASLprep) has it: one text for the ways of typing it.
         static fn prepare(password: string) -> string {
@@ -625,6 +646,8 @@ namespace db {
         // Its place in its server's pool.
         public slots: Semaphore = null
         public generation: int = 0
+        // Behind a load balancer: which of its servers this one is to (its serviceId), else "".
+        public service: string = ""
         private open: bool = true
         public lastUsedMs: long = 0
 
@@ -658,7 +681,7 @@ namespace db {
                 s.setTimeoutMs(keys == null ? o.connectTimeoutMs : o.socketTimeoutMs);
                 return c;
             } catch (e: Exception) {
-                if (c != null) { c.close(); }
+                if (c != null) { c.close(); if (e is MongoError) { (e as MongoError).__service = c.service; } }
                 if (e is MongoError || e is ValueError) { throw e; }
                 let late = e is TimeoutError;
                 throw new MongoError("cannot connect to MongoDB at " + where + ": " + e.message(), late ? 89 : 6, late ? "NetworkTimeout" : "HostUnreachable", "hello");
@@ -670,12 +693,13 @@ namespace db {
             let me = bson("driver", bson("name", "grav-db", "version", "0"), "os", bson("type", OS.platform()));
             if (o.appName != "") { me.set("application", bson("name", o.appName)); }
             let h = bson("hello", 1, "client", me);
+            if (o.loadBalanced) { h.set("loadBalanced", true); }
             if (!o.compressors.isEmpty()) { h.set("compression", o.compressors.filter(fn(c: string) => MongoCompressor.has(c))); }
             if (o.user != "" && o.authMechanism == "" && keys != null) { h.set("saslSupportedMechs", o.__authSource() + "." + o.user); }
             let r: BsonDocument = null;
             let from = Time.monotonicNs();
             try { r = self.command("admin", h, "hello"); } catch (e: MongoError) {
-                if (e.code != 59 || e.response == null) { throw e; }        // (servers before 4.4 may not know hello by that name)
+                if (e.code != 59 || e.response == null || o.loadBalanced) { throw e; }        // (servers before 4.4 may not know hello by that name)
                 let old = bson("isMaster", 1);
                 for ((k, v) in h) { if (k != "hello") { old.set(k, v); } }
                 self.legacy = true;
@@ -692,6 +716,14 @@ namespace db {
             self.info = self.read(r);
             self.sessions = self.info.sessionMinutes > 0;
             self.retryable = self.sessions && (self.member || self.mongos);
+            if (o.loadBalanced) {
+                let id = r.get("serviceId");
+                if (!(id is ObjectId)) { throw new MongoError("the server at " + self.address + " does not support loadBalanced=true: it gives no serviceId (is this a mongos's loadBalancerPort?)", 354, "LoadBalancerSupportMismatch", "hello"); }
+                self.service = (id as ObjectId).toHex();
+                self.mongos = true;
+                self.sessions = true;
+                self.retryable = true;
+            }
             if (o.replicaSet != "" && r.getString("setName") != o.replicaSet) {
                 throw new MongoError("the server at " + self.address + " is not in the replica set '" + o.replicaSet + "'" + (self.member ? " but in '" + r.getString("setName") + "'" : ""), 93, "InvalidReplicaSetConfig", "hello");
             }
@@ -912,6 +944,9 @@ namespace db {
         public span: Span = null
         // The server that answered.
         public answered: string = ""
+        // Behind a load balancer: whether it starts a cursor, and the connection of that cursor, which it keeps.
+        public opens: bool = false
+        public held: MongoConnection = null
         constructor(db: string, body: BsonDocument, name: string, prefer: ReadPreference) { self.db = db; self.body = body; self.name = name; self.prefer = prefer; }
     }
 
@@ -942,11 +977,17 @@ namespace db {
         private maxDocument: int = 16777216
         private maxMessage: int = 48000000
         private maxBatch: int = 100000
+        // Behind a load balancer, connections kept by cursors and by transactions.
+        private balanced: bool
+        private byCursors: AtomicInt = new AtomicInt(0)
+        private bySessions: AtomicInt = new AtomicInt(0)
 
         private constructor(o: MongoOptions) {
             if (o.srvHost != "" && o.hosts.isEmpty()) { o.resolve(); }
+            o.__checkBalanced();
             if (o.hosts.isEmpty()) { o.hosts.push(new MongoHost("localhost")); }
             MongoAuth.check(o);
+            if (o.authMechanism == "GSSAPI") { MongoKerberos.__need(); }
             if (o.maxPoolSize < 1) { throw new ValueError("a client needs at least one connection"); }
             if (o.tls) {
                 if (o.tlsContext != null) { self.tls = o.tlsContext; }
@@ -958,6 +999,8 @@ namespace db {
             }
             self.options = o;
             self.servers = new MongoServers(o.hosts, o.maxPoolSize);
+            self.balanced = o.loadBalanced;
+            if (self.balanced) { self.servers.all[0].kind = MongoServerKind.Balancer; }
         }
         // Connects as the URI says (see MongoOptions.parse), to the first of its servers that answers. When
         // that is a member of a replica set, the others are found through it.
@@ -995,7 +1038,7 @@ namespace db {
         fn ping() -> bool { try { self.__exec(new MongoCall("admin", bson("ping", 1), "ping", new ReadPreference("primaryPreferred"))); return true; } catch (e: MongoError) { return false; } }
         // The server's version ("8.0.4").
         fn serverVersion() -> string { return self.admin(bson("buildInfo", 1), new ReadPreference("primaryPreferred"), null).getString("version"); }
-        // The servers it knows now, and what each is: "primary", "secondary", "standalone", "mongos", "other"
+        // The servers it knows now, and what each is: "primary", "secondary", "standalone", "mongos", "load balancer", "other"
         // (an arbiter, or one that is starting) or "unknown" (it does not answer, or was not asked yet).
         fn servers() -> HashMap<string, string> {
             let out = new HashMap<string, string>();
@@ -1016,7 +1059,8 @@ namespace db {
         private fn borrow() -> MongoServerSession {
             let now = Time.monotonicMs();
             self.lock.lock();
-            let least = now - 60000 * ((self.sessionMinutes == 0 ? 30 : self.sessionMinutes) - 1);
+            // (behind a load balancer they are kept however old, as the specification has it)
+            let least = self.balanced ? -1 : now - 60000 * ((self.sessionMinutes == 0 ? 30 : self.sessionMinutes) - 1);
             let s: MongoServerSession = null;
             while (s == null && !self.free.isEmpty()) {
                 s = self.free.pop();
@@ -1084,7 +1128,7 @@ namespace db {
                 let c: MongoConnection = null;
                 try {
                     if (ctx != null) { ctx.check(); }
-                    c = self.acquire(k.prefer, k.address == "" && (within || k.ending) ? s.__pin() : k.address, ctx, false);
+                    c = self.balanced ? self.kept(k, within) : self.acquire(k.prefer, k.address == "" && (within || k.ending) ? s.__pin() : k.address, ctx, false);
                     if (k.retry && k.write && !k.ending) {
                         // (a number in a session, its own if need be, for the server to know a second try by)
                         if (!c.retryable) { if (first != null) { throw first; } }
@@ -1107,7 +1151,7 @@ namespace db {
                         if (e != null) { throw e; }
                     }
                     k.answered = c.address;
-                    self.release(c);
+                    if (self.balanced) { self.keep(k, c, r, within); } else { self.release(c); }
                     if (k.own != null) { self.done(k); }
                     return r;
                 } catch (x: Exception) {
@@ -1119,6 +1163,44 @@ namespace db {
             }
             return null;
         }
+        // ── behind a load balancer ───────────────────────────────────────────────
+        // The connection for `k`: its cursor's or its transaction's, or any.
+        private fn kept(k: MongoCall, within: bool) -> MongoConnection {
+            if (k.held != null) { return k.held; }
+            let s = k.session;
+            if (s != null) {
+                if (!within && !k.ending) { s.__unpin(); }                  // (its last transaction is over for good)
+                else if (s.__held() != null) { return s.__held(); }
+            }
+            return self.acquire(k.prefer, "", k.ctx, false);
+        }
+        // After the answer `r` to `k`: `c` stays with the transaction or the cursor that is open on it, or goes back.
+        private fn keep(k: MongoCall, c: MongoConnection, r: BsonDocument, within: bool) {
+            if (k.held != null) { return; }                                 // (the cursor gives it back)
+            let s = k.session;
+            if (within && s.__held() == null) { s.__hold(c); self.bySessions.increment(); }
+            if (s != null && s.__held() != null) { return; }
+            if (k.opens) {
+                let cur = r.__inner("cursor", 3);
+                if (cur != null && cur.getInt("id") != 0) { k.held = c; self.byCursors.increment(); return; }
+            }
+            self.release(c);
+        }
+        // After a failure of `k` on `c`: a transaction stays on it while it is good.
+        private fn unkeep(k: MongoCall, c: MongoConnection, within: bool) {
+            if (k.held != null) { return; }
+            let s = k.session;
+            if (within && s.__held() == null) { s.__hold(c); self.bySessions.increment(); }
+            if ((within || k.ending) && s.__held() != null) { if (!c.isOpen()) { s.__unpin(); } return; }
+            self.release(c);
+        }
+        // Takes back the connection of a transaction, or of a cursor: `o`, when it is to be closed on the server.
+        fn __letGo(c: MongoConnection, cursor: bool, o: MongoOrphan) {
+            (cursor ? self.byCursors : self.bySessions).decrement();
+            if (o != null && self.isOpen() && c.isOpen()) { MongoClient.kill(c, o); }
+            self.release(c);
+        }
+
         private fn done(k: MongoCall) { self.__giveBack(k.own); k.own = null; k.number = 0; }
         private static fn locate(span: Span, address: string) {
             let at = Str.lastIndexOf(address, ":");
@@ -1142,13 +1224,13 @@ namespace db {
                     } else if (c.member || c.mongos) { self.heard(k, e.response); }
                     if (over == null) { self.blame(c, e); }
                 }
-                self.release(c);
+                if (self.balanced) { self.unkeep(k, c, within); } else { self.release(c); }
             }
             if (over != null) { return over; }
             if (e == null || e == first) { return x; }
             if (e.code == 50 && k.timed) { return new TimeoutError("deadline exceeded"); }
             // (the sign-in has expired, and the command did not run: once more, on a connection with a new one)
-            if (e.code == 391 && e.response != null && first == null) { MongoAuth.__forget(self.keys, self.keyLock); return null; }
+            if (e.code == 391 && e.response != null && first == null) { MongoAuth.__forget(self.keys, self.keyLock); return k.held == null ? null : e; }
             let cut = e.response == null && (e.code == 6 || e.code == 89 || e.code == 9001);
             if (within) {
                 if (cut || e.__unselected) { e.__label("TransientTransactionError"); }
@@ -1343,7 +1425,8 @@ namespace db {
                     if (ctx != null && ctx.isCancelled()) { throw e; }
                     if (e.code == 18) { throw e; }                          // (the password is as wrong at the next one)
                     let lost = e.response == null || MongoError.__moved(e.code);
-                    if (lost) { self.lostAt(s, e.message()); }
+                    if (self.balanced) { if (lost && e.__service != "") { self.lostService(s, e.__service, -1); } }
+                    else if (lost) { self.lostAt(s, e.message()); }
                     if (address != "") { throw e; }
                     if (set) {
                         if (!lost) { throw e; }
@@ -1391,7 +1474,11 @@ namespace db {
             try { s.slots.acquire(ctx == null ? Context.withTimeout(wait) : ctx.childWithTimeout(wait)); }
             catch (e: TimeoutError) {
                 if (ctx != null) { ctx.check(); }
-                throw new MongoError("no connection became free in ${wait} ms: all ${self.options.maxPoolSize} are in use", 89, "NetworkTimeout", "");
+                let all = self.options.maxPoolSize;
+                let cursors = self.byCursors.get();
+                let sessions = self.bySessions.get();
+                throw new MongoError("no connection became free in ${wait} ms: all ${all} are in use" +
+                    (self.balanced ? ", ${cursors} by cursors, ${sessions} by transactions and ${Math.max(all - cursors - sessions, 0 as long)} by other operations" : ""), 89, "NetworkTimeout", "");
             }
         }
         // An idle connection to `s`, or a new one (whose lastUsedMs is 0).
@@ -1422,7 +1509,7 @@ namespace db {
                 for (i, x in known.all) { if (x == s) { self.host = i; } }
                 if (c.member && !self.options.directConnection) { known.following = true; known.setName = c.info.setName; }
             }
-            known.learn(s, c.info, c.helloMs, Time.monotonicMs());
+            if (!self.balanced) { known.learn(s, c.info, c.helloMs, Time.monotonicMs()); }
             let trash = self.trash();
             let found = !was && known.following;
             self.lock.unlock();
@@ -1434,18 +1521,21 @@ namespace db {
             while (c.isOpen()) {
                 self.lock.lock();
                 let s = self.servers.find(c.address);
-                let keep = s != null && c.generation == s.generation && self.isOpen();
+                let keep = s != null && (c.generation == s.generation || s.good(c)) && self.isOpen();
                 // Closes the cursors dropped while no connection was free.
                 let o = keep && !s.orphans.isEmpty() ? s.orphans.pop() : null;
                 if (keep && o == null) { s.idle.push(c); }
                 self.lock.unlock();
                 if (!keep) { c.close(); }
                 if (o == null) { break; }
-                let body = bson("killCursors", o.collection, "cursors", bsonArray(new BsonLong(o.id)));
-                if (o.session != null) { body.set("lsid", o.session); }
-                try { c.command(o.db, body, "killCursors"); } catch (e: Exception) { }      // (it times out there by itself)
+                MongoClient.kill(c, o);
             }
             c.slots.release();
+        }
+        private static fn kill(c: MongoConnection, o: MongoOrphan) {
+            let body = bson("killCursors", o.collection, "cursors", bsonArray(new BsonLong(o.id)));
+            if (o.session != null) { body.set("lsid", o.session); }
+            try { c.command(o.db, body, "killCursors"); } catch (e: Exception) { }      // (it times out there by itself)
         }
         // Closes a cursor on the server: now if a connection is free, else with the next one that comes back.
         fn __kill(o: MongoOrphan) {
@@ -1468,6 +1558,10 @@ namespace db {
             let cut = e.response == null && (e.code == 6 || e.code == 9001);        // (one that is only slow is not lost)
             let moved = e.response != null && (MongoError.__moved(e.code) || (e.writeConcernError != null && MongoError.__moved(MongoError.codeOf(e.writeConcernError))));
             if (!cut && !moved) { return; }
+            if (self.balanced) {
+                if (cut || e.code == 11600 || e.code == 91) { let s = self.servers.all[0]; self.lostService(s, c.service, c.generation); }
+                return;
+            }
             self.lock.lock();
             let known = self.servers;
             let s = known.find(c.address);
@@ -1484,6 +1578,15 @@ namespace db {
             self.lock.unlock();
             MongoClient.sweep(trash);
             if (set) { self.look(true); }
+        }
+        // One of the servers behind the load balancer is no good, says a connection of `generation` (-1: a new one):
+        // its connections go, the others' stay.
+        private fn lostService(s: MongoServer, service: string, generation: int) {
+            self.lock.lock();
+            self.servers.clearService(s, service, generation);
+            let trash = self.trash();
+            self.lock.unlock();
+            MongoClient.sweep(trash);
         }
         private fn lostAt(s: MongoServer, why: string) {
             self.lock.lock();
@@ -2087,6 +2190,7 @@ namespace db {
         private from: string = ""                 // the collection to ask for more of
         private id: long = 0                      // 0: the server has no more
         private address: string                   // the server that has it
+        private held: MongoConnection             // behind a load balancer, the connection it stays on while it is open
         private batch: BsonDocument               // the array of documents, in the answer it came in
         private off: int = 4                      // the next of them
         private size: int
@@ -2102,6 +2206,7 @@ namespace db {
             self.client = client;
             self.db = k.db;
             self.address = k.address;
+            self.held = k.held;
             self.size = size;
             self.ctx = k.ctx;
             self.session = k.session;
@@ -2111,6 +2216,7 @@ namespace db {
 
         // Runs `k`, whose answer is a cursor.
         static fn __start(client: MongoClient, k: MongoCall, batchSize: int) -> MongoCursor {
+            k.opens = true;
             let r = client.__exec(k);
             k.address = k.answered;
             let cur = new MongoCursor(client, k, batchSize);
@@ -2120,6 +2226,7 @@ namespace db {
         }
         // The same, for a change stream.
         static fn __follow(client: MongoClient, k: MongoCall, batchSize: int, wait: int) -> MongoCursor {
+            k.opens = true;
             let r = client.__exec(k);
             k.address = k.answered;
             let cur = new MongoCursor(client, k, batchSize);
@@ -2182,10 +2289,23 @@ namespace db {
             k.session = s;
             k.ctx = self.ctx;
             k.more = true;
-            let r = self.client.__exec(k);
+            k.held = self.held;
+            let r = self.held == null ? self.client.__exec(k) : self.stay(k, id);
             self.id = id;
             self.load(r, "nextBatch", "getMore");
+            if (self.held != null && self.id == 0) { self.letGo(0); }
         }
+        // Runs `k` on the connection it stays on, giving that back when it fails.
+        private fn stay(k: MongoCall, id: long) -> BsonDocument {
+            try { return self.client.__exec(k); } catch (e: Exception) { self.letGo(id); throw e; }
+            return null;
+        }
+        private fn letGo(id: long) {
+            let c = self.held;
+            self.held = null;
+            self.client.__letGo(c, true, id == 0 ? null : self.orphan(id));
+        }
+        private fn orphan(id: long) -> MongoOrphan { return new MongoOrphan(self.db, self.from, id, self.address, self.session == null ? null : self.session.id()); }
         // The next document (StateError when there is none).
         public fn next() -> BsonDocument {
             if (!self.hasNext()) { throw new StateError("the cursor has no more documents"); }
@@ -2217,8 +2337,9 @@ namespace db {
             let id = self.id;
             self.id = 0;
             if (self.batch != null) { self.off = self.batch.__size(); }
+            if (self.held != null) { self.letGo(id); return; }
             // (one of a transaction ends with it)
-            if (id != 0 && self.client != null && self.transaction == 0) { self.client.__kill(new MongoOrphan(self.db, self.from, id, self.address, self.session == null ? null : self.session.id())); }
+            if (id != 0 && self.client != null && self.transaction == 0) { self.client.__kill(self.orphan(id)); }
         }
     }
 }

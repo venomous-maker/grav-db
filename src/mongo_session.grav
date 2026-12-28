@@ -62,6 +62,7 @@ namespace db {
         private state: int = 0                    // 0 no transaction, 1 begun here, 2 the server knows it, 3 committed, 4 aborted
         private sent: bool = false                // whether the server was told of the one that was committed
         private pin: string = ""                  // the mongos that has the transaction
+        private held: MongoConnection = null      // behind a load balancer, the connection the transaction stays on
         private token: BsonDocument = null        // what another mongos needs to end it
         private open: bool = true
 
@@ -85,6 +86,7 @@ namespace db {
         fn close() {
             if (!self.open) { return; }
             if (self.inTransaction()) { try { self.abortTransaction(); } catch (e: Exception) { } }      // (the server ends it in time)
+            self.__unpin();
             self.open = false;
             self.client.__giveBack(self.inner);
         }
@@ -99,7 +101,7 @@ namespace db {
             self.options = o;
             self.state = 1;
             self.sent = false;
-            self.pin = "";
+            self.__unpin();
             self.token = null;
             self.inner.number += 1;
         }
@@ -127,7 +129,7 @@ namespace db {
                 let c = e.writeConcernError;
                 if (e.isNetwork() || e.__unselected || e.hasLabel("RetryableWriteError") || e.code == 50 || (c != null && e.code != 79 && e.code != 100)) {
                     e.__label("UnknownTransactionCommitResult");
-                    self.pin = "";
+                    self.__unpin();
                 }
                 throw e;
             }
@@ -150,7 +152,7 @@ namespace db {
             self.ctx = Context.withTimeout(10000);
             try { self.end(body, "abortTransaction"); } catch (e: Exception) { }      // (see above)
             self.ctx = ctx;
-            self.pin = "";
+            self.__unpin();
         }
         // Runs `body` in a transaction: committed when it returns, aborted when it throws (and the
         // exception goes on). When the server says it was only bad luck (another transaction was in the
@@ -258,7 +260,15 @@ namespace db {
             let token = self.pin == "" ? null : r.__inner("recoveryToken", 3);
             if (token != null) { self.token = token.copy(); }
         }
-        // The mongos that has the transaction failed.
-        fn __unpin() { self.pin = ""; }
+        // The mongos that has the transaction failed, or the transaction is over.
+        fn __unpin() {
+            self.pin = "";
+            let c = self.held;
+            if (c == null) { return; }
+            self.held = null;
+            self.client.__letGo(c, false, null);
+        }
+        fn __held() -> MongoConnection { return self.held; }
+        fn __hold(c: MongoConnection) { self.held = c; }
     }
 }

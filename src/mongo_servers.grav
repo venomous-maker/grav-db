@@ -8,7 +8,7 @@ import "mongo.grav"
 
 namespace db {
 
-    enum MongoServerKind { Unknown, Standalone, Mongos, Primary, Secondary, Other }
+    enum MongoServerKind { Unknown, Standalone, Mongos, Primary, Secondary, Other, Balancer }
 
     // What a server's answer to "hello" says, read once (ValueError when it makes no sense).
     class MongoHello {
@@ -69,6 +69,8 @@ namespace db {
         public slots: Semaphore
         // Goes up when its connections are no good any more: one from before is closed when it comes back.
         public generation: int = 0
+        // Of a load balancer: which generation the connections to a service have to be of, at least, where some were no good.
+        public since: HashMap<string, int> = null
         // The connection that asks how it is, whether that is happening now, and when it last began.
         public monitor: MongoConnection = null
         public probing: bool = false
@@ -76,6 +78,8 @@ namespace db {
         // Whether it has left the set.
         public gone: bool = false
         constructor(host: MongoHost, poolSize: int) { self.host = host; self.address = host.toString(); self.slots = new Semaphore(poolSize); }
+        // Whether connection `c`, of an older generation, is good to use still: those of another service behind the balancer.
+        fn good(c: MongoConnection) -> bool { return self.since != null && c.generation >= self.since.getOr(c.service, 0); }
         fn readable() -> bool { return self.kind == MongoServerKind.Primary || self.kind == MongoServerKind.Secondary; }
     }
 
@@ -170,6 +174,18 @@ namespace db {
             s.idle.clear();
         }
 
+        // The connections to one service behind the load balancer `s` are no good any more, unless the one that says so,
+        // of `generation` (-1: a new one), is from before the last time.
+        fn clearService(s: MongoServer, service: string, generation: int) {
+            if (s.since == null) { s.since = new HashMap<string, int>(); }
+            if (generation >= 0 && generation < s.since.getOr(service, 0)) { return; }
+            s.generation += 1;
+            s.since.put(service, s.generation);
+            let rest = new Array<MongoConnection>();
+            for (c in s.idle) { if (c.service == service) { self.trash.push(c); } else { rest.push(c); } }
+            s.idle = rest;
+        }
+
         // ── which to ask ─────────────────────────────────────────────────────────
         // The member of the set for a read with preference `p` (null: for a write), or null when none
         // will do just now. `turn` shares the reads out among those that are as good; `heartbeatMs` is how old
@@ -232,6 +248,7 @@ namespace db {
                 case MongoServerKind.Primary: return "primary"
                 case MongoServerKind.Secondary: return "secondary"
                 case MongoServerKind.Other: return "other"
+                case MongoServerKind.Balancer: return "load balancer"
                 default: return "unknown"
             }
         }
