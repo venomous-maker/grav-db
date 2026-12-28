@@ -783,6 +783,8 @@ namespace db {
         // An empty document.
         constructor() { self.reset(); }
         destructor() { %{ if (self->cap) free(self->p); free(self->idx); %}; }
+        // A document from names and values in turn: `BsonDocument.of("name", "Ada", "age", 36)`.
+        static fn of(...pairs: any) -> BsonDocument { return bson(...pairs); }
         private fn reset() {
             %{ if (self->cap) free(self->p); self->p = (grav_u8*)grav_bson_none; self->n = 5; self->cap = 0; self->deep = 1; %};
             self.__keep = null;
@@ -1048,6 +1050,8 @@ namespace db {
         // Sets field `key`, where it was or else at the end; returns this document. A document
         // or array is copied in. ValueError for a value BSON cannot hold, or nesting past 200.
         fn set(key: string, value: any) -> BsonDocument { self.own(); self.put(self.place(key), key, value); return self; }
+        // Sets several fields, given as names and values in turn: `doc.add("age", 37, "seen", true)`.
+        fn add(...pairs: any) -> BsonDocument { return self.setAll(bson(...pairs)); }
         fn operator[]=(key: string, value: any) { self.set(key, value); }
         // Sets it as an int64, also when an int32 would hold it.
         fn setLong(key: string, value: long) -> BsonDocument { return self.set(key, new BsonLong(value)); }
@@ -1251,6 +1255,8 @@ namespace db {
 
     // BSON bytes and Extended JSON, in and out.
     class Bson {
+        // An array of any values, as bsonArray() makes it: `Bson.array("a", 2, null)`.
+        static fn array(...items: any) -> Array<any> { return bsonArray(...items); }
         // The BSON of `d`.
         static fn encode(d: BsonDocument) -> Bytes { return d.toBytes(); }
         // The document that is all of `b` (ValueError when it is not a good one).
