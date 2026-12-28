@@ -20,7 +20,6 @@ import "database.grav"
 namespace db {
 
     %{
-    #include <dlfcn.h>
     #include <pthread.h>
     #include <stdio.h>
     #include <stdlib.h>
@@ -61,41 +60,52 @@ namespace db {
         int (*sendQueryPrepared)(void*, const char*, int, const char* const*, const int*, const int*, int);
         void* (*getResult)(void*);
     } grav_pg_pipe;
-    static int grav_pg_ok = 0, grav_pg_piped = 0;
-    static pthread_once_t grav_pg_once = PTHREAD_ONCE_INIT;
     enum { GRAV_PG_EMPTY = 0, GRAV_PG_COMMAND = 1, GRAV_PG_TUPLES = 2, GRAV_PG_SYNC = 10 };
 
-    static void grav_pg_load(void) {
-        static const char* const names[] = { "libpq.so.5", "libpq.so", "libpq.5.dylib", "libpq.dylib", 0 };
-        void* h = 0;
-        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (!h) return;
-    #define GRAV_PG_FN(s, field, name) *(void**)(&s.field) = dlsym(h, name)
-        GRAV_PG_FN(grav_pg, connectdbParams, "PQconnectdbParams"); GRAV_PG_FN(grav_pg, status, "PQstatus");
-        GRAV_PG_FN(grav_pg, errorMessage, "PQerrorMessage"); GRAV_PG_FN(grav_pg, finish, "PQfinish");
-        GRAV_PG_FN(grav_pg, setNoticeProcessor, "PQsetNoticeProcessor"); GRAV_PG_FN(grav_pg, exec, "PQexec");
-        GRAV_PG_FN(grav_pg, prepare, "PQprepare"); GRAV_PG_FN(grav_pg, execPrepared, "PQexecPrepared");
-        GRAV_PG_FN(grav_pg, resultStatus, "PQresultStatus"); GRAV_PG_FN(grav_pg, resultErrorField, "PQresultErrorField");
-        GRAV_PG_FN(grav_pg, clear, "PQclear"); GRAV_PG_FN(grav_pg, ntuples, "PQntuples");
-        GRAV_PG_FN(grav_pg, nfields, "PQnfields"); GRAV_PG_FN(grav_pg, fname, "PQfname");
-        GRAV_PG_FN(grav_pg, ftype, "PQftype"); GRAV_PG_FN(grav_pg, getvalue, "PQgetvalue");
-        GRAV_PG_FN(grav_pg, getlength, "PQgetlength"); GRAV_PG_FN(grav_pg, getisnull, "PQgetisnull");
-        GRAV_PG_FN(grav_pg, cmdTuples, "PQcmdTuples"); GRAV_PG_FN(grav_pg, transactionStatus, "PQtransactionStatus");
-        GRAV_PG_FN(grav_pg, parameterStatus, "PQparameterStatus"); GRAV_PG_FN(grav_pg, libVersion, "PQlibVersion");
-        GRAV_PG_FN(grav_pg, db, "PQdb"); GRAV_PG_FN(grav_pg, user, "PQuser");
-        GRAV_PG_FN(grav_pg, host, "PQhost"); GRAV_PG_FN(grav_pg, port, "PQport");
-        GRAV_PG_FN(grav_pg_pipe, enter, "PQenterPipelineMode"); GRAV_PG_FN(grav_pg_pipe, exit, "PQexitPipelineMode");
-        GRAV_PG_FN(grav_pg_pipe, sync, "PQpipelineSync"); GRAV_PG_FN(grav_pg_pipe, sendQueryPrepared, "PQsendQueryPrepared");
-        GRAV_PG_FN(grav_pg_pipe, getResult, "PQgetResult");
-    #undef GRAV_PG_FN
-        void** all = (void**)&grav_pg;
-        for (size_t i = 0; i < sizeof grav_pg / sizeof(void*); i++) if (!all[i]) return;
-        grav_pg_ok = 1;
-        void** pipe = (void**)&grav_pg_pipe;
-        grav_pg_piped = 1;
-        for (size_t i = 0; i < sizeof grav_pg_pipe / sizeof(void*); i++) if (!pipe[i]) grav_pg_piped = 0;
+    static const GravDynSym grav_pg_syms[] = {
+        GRAV_DYN_SYM(0, grav_pg.connectdbParams, "PQconnectdbParams"),
+        GRAV_DYN_SYM(0, grav_pg.status, "PQstatus"),
+        GRAV_DYN_SYM(0, grav_pg.errorMessage, "PQerrorMessage"),
+        GRAV_DYN_SYM(0, grav_pg.finish, "PQfinish"),
+        GRAV_DYN_SYM(0, grav_pg.setNoticeProcessor, "PQsetNoticeProcessor"),
+        GRAV_DYN_SYM(0, grav_pg.exec, "PQexec"),
+        GRAV_DYN_SYM(0, grav_pg.prepare, "PQprepare"),
+        GRAV_DYN_SYM(0, grav_pg.execPrepared, "PQexecPrepared"),
+        GRAV_DYN_SYM(0, grav_pg.resultStatus, "PQresultStatus"),
+        GRAV_DYN_SYM(0, grav_pg.resultErrorField, "PQresultErrorField"),
+        GRAV_DYN_SYM(0, grav_pg.clear, "PQclear"),
+        GRAV_DYN_SYM(0, grav_pg.ntuples, "PQntuples"),
+        GRAV_DYN_SYM(0, grav_pg.nfields, "PQnfields"),
+        GRAV_DYN_SYM(0, grav_pg.fname, "PQfname"),
+        GRAV_DYN_SYM(0, grav_pg.ftype, "PQftype"),
+        GRAV_DYN_SYM(0, grav_pg.getvalue, "PQgetvalue"),
+        GRAV_DYN_SYM(0, grav_pg.getlength, "PQgetlength"),
+        GRAV_DYN_SYM(0, grav_pg.getisnull, "PQgetisnull"),
+        GRAV_DYN_SYM(0, grav_pg.cmdTuples, "PQcmdTuples"),
+        GRAV_DYN_SYM(0, grav_pg.transactionStatus, "PQtransactionStatus"),
+        GRAV_DYN_SYM(0, grav_pg.parameterStatus, "PQparameterStatus"),
+        GRAV_DYN_SYM(0, grav_pg.libVersion, "PQlibVersion"),
+        GRAV_DYN_SYM(0, grav_pg.db, "PQdb"),
+        GRAV_DYN_SYM(0, grav_pg.user, "PQuser"),
+        GRAV_DYN_SYM(0, grav_pg.host, "PQhost"),
+        GRAV_DYN_SYM(0, grav_pg.port, "PQport"),
+        GRAV_DYN_OPTIONAL(0, grav_pg_pipe.enter, "PQenterPipelineMode"),
+        GRAV_DYN_OPTIONAL(0, grav_pg_pipe.exit, "PQexitPipelineMode"),
+        GRAV_DYN_OPTIONAL(0, grav_pg_pipe.sync, "PQpipelineSync"),
+        GRAV_DYN_OPTIONAL(0, grav_pg_pipe.sendQueryPrepared, "PQsendQueryPrepared"),
+        GRAV_DYN_OPTIONAL(0, grav_pg_pipe.getResult, "PQgetResult"),
+    };
+    _Static_assert(GRAV_DYN_COUNT(grav_pg_syms) == sizeof grav_pg / sizeof(void*) + sizeof grav_pg_pipe / sizeof(void*), "a function is missing from grav_pg_syms");
+    static GravDynTable grav_pg_lib = {
+        .file = { { { "libpq.so.5", "libpq.so", "libpq.5.dylib", "libpq.dylib" }, 1 } },
+        .syms = grav_pg_syms, .count = GRAV_DYN_COUNT(grav_pg_syms),
+    };
+    static int grav_pg_ready(void) { return grav_dyn_ready(&grav_pg_lib); }
+    /* (all five or none: an older libpq has no pipeline mode) */
+    static int grav_pg_can_pipe(void) {
+        return grav_pg_ready() && grav_pg_pipe.enter && grav_pg_pipe.exit && grav_pg_pipe.sync &&
+               grav_pg_pipe.sendQueryPrepared && grav_pg_pipe.getResult;
     }
-    static int grav_pg_ready(void) { pthread_once(&grav_pg_once, grav_pg_load); return grav_pg_ok; }
     static void grav_pg_quiet(void* arg, const char* message) { (void)arg; (void)message; }   /* NOTICEs are not printed */
     static const char* grav_pg_copy(const char* s, long n) {
         if (!s) s = "";
@@ -301,14 +311,14 @@ namespace db {
         h->want[i] = 0;
         switch (v.tag) {
             case GRAV_ANY_NULL: h->vals[i] = 0; h->want[i] = h->types[i]; return 0;   /* (fits any type) */
-            case GRAV_ANY_INT: case GRAV_ANY_ENUM: snprintf(t, 32, "%lld", (long long)v.v.i); break;
-            case GRAV_ANY_UINT: snprintf(t, 32, "%llu", (unsigned long long)v.v.u); break;
+            case GRAV_ANY_INT: case GRAV_ANY_ENUM: grav_db_itext(t, (long long)v.v.i); break;
+            case GRAV_ANY_UINT: grav_db_utext(t, (unsigned long long)v.v.u, 0); break;
             case GRAV_ANY_BOOL: strcpy(t, v.v.b ? "true" : "false"); break;
             case GRAV_ANY_FLOAT: {
                 double d = v.v.f;
                 if (isnan(d)) strcpy(t, "NaN");
                 else if (isinf(d)) strcpy(t, d > 0 ? "Infinity" : "-Infinity");
-                else for (int p = 15; p <= 17; p++) { snprintf(t, 32, "%.*g", p, d); if (strtod(t, 0) == d) break; }
+                else grav_db_ftext(t, d);
                 break;
             }
             case GRAV_ANY_STR: h->vals[i] = v.v.s; h->lens[i] = (int)grav_str_len(v.v.s); return 0;
@@ -479,7 +489,7 @@ namespace db {
             return pg;
         }
         private static fn need() {
-            if (!Postgres.available()) { throw new StateError("PostgreSQL is not available: libpq could not be loaded"); }
+            if (!Postgres.available()) { throw new StateError("PostgreSQL is not available: libpq could not be loaded: " + %{ grav_strdup(grav_pg_lib.why) %} as string); }
         }
     }
 
@@ -626,7 +636,7 @@ namespace db {
         protected fn batch(sql: string, rows: Array<Array<any>>) -> long {
             let tuple = rows.size() > 1 ? Postgres.valuesTuple(sql) : "";
             if (tuple != "") { return self.multiRow(sql, tuple, rows); }
-            if (!(%{ grav_pg_piped %} as bool)) { return super.batch(sql, rows); }
+            if (!(%{ grav_pg_can_pipe() %} as bool)) { return super.batch(sql, rows); }
             return (self.borrow(sql) as PostgresStatement).many(rows);
         }
         private fn multiRow(sql: string, tuple: string, rows: Array<Array<any>>) -> long {
@@ -826,6 +836,7 @@ namespace db {
 
         // Sets `args` (their count must match the placeholders).
         private fn bind(args: Array<any>) {
+            if (args == null) { self.bind(__null()); return; }
             let h = self.h;
             self.keep.clear();
             let want = %{ ((grav_pg_stmt*)h)->n %} as int;

@@ -18,8 +18,6 @@ import "mongo.grav"
 namespace db {
 
     %{
-    #include <dlfcn.h>
-    #include <pthread.h>
     #include <stdbool.h>
     #include <stdint.h>
     #include <string.h>
@@ -65,30 +63,48 @@ namespace db {
         bool (*ctx_finalize)(grav_mcr_ctx*, grav_mcr_bin*);
     } grav_mcr;
     static bool (*grav_mcr_rewrap)(grav_mcr_ctx*, grav_mcr_bin*);        /* (not in every version) */
-    static int grav_mcr_ok = 0;
-    static pthread_once_t grav_mcr_once = PTHREAD_ONCE_INIT;
-    static void grav_mcr_load(void) {
-        static const char* const names[] = { "libmongocrypt.so.0", "libmongocrypt.so", "libmongocrypt.0.dylib", "libmongocrypt.dylib", 0 };
-        void* h = 0;
-        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-        if (!h) return;
-    #define GRAV_MCR_FN(name) *(void**)(&grav_mcr.name) = dlsym(h, "mongocrypt_" #name)
-        GRAV_MCR_FN(version); GRAV_MCR_FN(binary_new); GRAV_MCR_FN(binary_new_from_data); GRAV_MCR_FN(binary_data); GRAV_MCR_FN(binary_len);
-        GRAV_MCR_FN(binary_destroy); GRAV_MCR_FN(status_new); GRAV_MCR_FN(status_code); GRAV_MCR_FN(status_message); GRAV_MCR_FN(status_destroy);
-        *(void**)(&grav_mcr.create) = dlsym(h, "mongocrypt_new");
-        GRAV_MCR_FN(setopt_kms_providers); GRAV_MCR_FN(init); GRAV_MCR_FN(status); GRAV_MCR_FN(destroy);
-        GRAV_MCR_FN(ctx_new); GRAV_MCR_FN(ctx_status); GRAV_MCR_FN(ctx_destroy); GRAV_MCR_FN(ctx_setopt_key_id); GRAV_MCR_FN(ctx_setopt_key_alt_name);
-        GRAV_MCR_FN(ctx_setopt_key_material); GRAV_MCR_FN(ctx_setopt_algorithm); GRAV_MCR_FN(ctx_setopt_key_encryption_key); GRAV_MCR_FN(ctx_datakey_init);
-        GRAV_MCR_FN(ctx_explicit_encrypt_init); GRAV_MCR_FN(ctx_explicit_decrypt_init); GRAV_MCR_FN(ctx_state); GRAV_MCR_FN(ctx_mongo_op);
-        GRAV_MCR_FN(ctx_mongo_feed); GRAV_MCR_FN(ctx_mongo_done); GRAV_MCR_FN(ctx_next_kms_ctx); GRAV_MCR_FN(ctx_kms_done); GRAV_MCR_FN(ctx_finalize);
-    #undef GRAV_MCR_FN
-        *(void**)(&grav_mcr_rewrap) = dlsym(h, "mongocrypt_ctx_rewrap_many_datakey_init");
-        void** all = (void**)&grav_mcr;
-        int ok = 1;
-        for (size_t i = 0; i < sizeof grav_mcr / sizeof(void*); i++) if (!all[i]) ok = 0;
-        grav_mcr_ok = ok;
-    }
-    static int grav_mcr_ready(void) { pthread_once(&grav_mcr_once, grav_mcr_load); return grav_mcr_ok; }
+    static const GravDynSym grav_mcr_syms[] = {
+        GRAV_DYN_SYM(0, grav_mcr.create, "mongocrypt_new"),
+        GRAV_DYN_SYM(0, grav_mcr.version, "mongocrypt_version"),
+        GRAV_DYN_SYM(0, grav_mcr.binary_new, "mongocrypt_binary_new"),
+        GRAV_DYN_SYM(0, grav_mcr.binary_new_from_data, "mongocrypt_binary_new_from_data"),
+        GRAV_DYN_SYM(0, grav_mcr.binary_data, "mongocrypt_binary_data"),
+        GRAV_DYN_SYM(0, grav_mcr.binary_len, "mongocrypt_binary_len"),
+        GRAV_DYN_SYM(0, grav_mcr.binary_destroy, "mongocrypt_binary_destroy"),
+        GRAV_DYN_SYM(0, grav_mcr.status_new, "mongocrypt_status_new"),
+        GRAV_DYN_SYM(0, grav_mcr.status_code, "mongocrypt_status_code"),
+        GRAV_DYN_SYM(0, grav_mcr.status_message, "mongocrypt_status_message"),
+        GRAV_DYN_SYM(0, grav_mcr.status_destroy, "mongocrypt_status_destroy"),
+        GRAV_DYN_SYM(0, grav_mcr.setopt_kms_providers, "mongocrypt_setopt_kms_providers"),
+        GRAV_DYN_SYM(0, grav_mcr.init, "mongocrypt_init"),
+        GRAV_DYN_SYM(0, grav_mcr.status, "mongocrypt_status"),
+        GRAV_DYN_SYM(0, grav_mcr.destroy, "mongocrypt_destroy"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_new, "mongocrypt_ctx_new"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_status, "mongocrypt_ctx_status"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_destroy, "mongocrypt_ctx_destroy"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_setopt_key_id, "mongocrypt_ctx_setopt_key_id"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_setopt_key_alt_name, "mongocrypt_ctx_setopt_key_alt_name"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_setopt_key_material, "mongocrypt_ctx_setopt_key_material"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_setopt_algorithm, "mongocrypt_ctx_setopt_algorithm"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_setopt_key_encryption_key, "mongocrypt_ctx_setopt_key_encryption_key"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_datakey_init, "mongocrypt_ctx_datakey_init"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_explicit_encrypt_init, "mongocrypt_ctx_explicit_encrypt_init"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_explicit_decrypt_init, "mongocrypt_ctx_explicit_decrypt_init"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_state, "mongocrypt_ctx_state"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_mongo_op, "mongocrypt_ctx_mongo_op"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_mongo_feed, "mongocrypt_ctx_mongo_feed"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_mongo_done, "mongocrypt_ctx_mongo_done"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_next_kms_ctx, "mongocrypt_ctx_next_kms_ctx"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_kms_done, "mongocrypt_ctx_kms_done"),
+        GRAV_DYN_SYM(0, grav_mcr.ctx_finalize, "mongocrypt_ctx_finalize"),
+        GRAV_DYN_OPTIONAL(0, grav_mcr_rewrap, "mongocrypt_ctx_rewrap_many_datakey_init"),
+    };
+    _Static_assert(GRAV_DYN_COUNT(grav_mcr_syms) == sizeof grav_mcr / sizeof(void*) + 1, "a function is missing from grav_mcr_syms");
+    static GravDynTable grav_mcr_lib = {
+        .file = { { { "libmongocrypt.so.0", "libmongocrypt.so", "libmongocrypt.0.dylib", "libmongocrypt.dylib" }, 0 } },
+        .syms = grav_mcr_syms, .count = GRAV_DYN_COUNT(grav_mcr_syms),
+    };
+    static int grav_mcr_ready(void) { return grav_dyn_ready(&grav_mcr_lib); }
 
     /* What went wrong in `x`, else in `c`; its code to *code. */
     static const char* grav_mcr_why(grav_mcr_t* c, grav_mcr_ctx* x, int* code) {
@@ -239,9 +255,9 @@ namespace db {
     class ClientEncryption {
         // The same value always gives the same bytes, so an encrypted field can be found by its value, and whoever sees the
         // database can tell which are equal. Not for floats, decimals, bools, documents and arrays.
-        static DETERMINISTIC: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
+        static const DETERMINISTIC: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic"
         // Different bytes each time: says nothing, and cannot be searched.
-        static RANDOM: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
+        static const RANDOM: string = "AEAD_AES_256_CBC_HMAC_SHA_512-Random"
         // The key vault.
         public keyVault: MongoCollection
         private c: byte* = null                   // mongocrypt_t*
@@ -252,7 +268,7 @@ namespace db {
         // without them nothing. `others` are more master keys by name, for keys made with "local:name"
         // (see rewrapManyDataKey).
         constructor(client: MongoClient, keyVault: string, masterKey: Bytes, others: HashMap<string, Bytes> = null) {
-            if (!ClientEncryption.available()) { throw new StateError("client-side encryption needs the system's libmongocrypt.so.0 (Debian's libmongocrypt0), which is not here"); }
+            if (!ClientEncryption.available()) { throw new StateError("client-side encryption needs the system's libmongocrypt.so.0 (Debian's libmongocrypt0), which is not here: " + %{ grav_strdup(grav_mcr_lib.why) %} as string); }
             let dot = Str.indexOf(keyVault, ".");
             if (dot < 1 || dot == keyVault.length - 1) { throw new ValueError("the key vault is \"database.collection\", not '" + keyVault + "'"); }
             let all = bson("local", bson("key", ClientEncryption.good(masterKey)));
@@ -288,6 +304,12 @@ namespace db {
             let d = t.run(self.keyVault);
             self.ensureIndex();
             return self.keyVault.insertOne(d) as BsonBinary;
+        }
+        // The same with the names one after the other: `createDataKey("ssn", "the key of 2026")`.
+        fn createDataKey(...names: string) -> BsonBinary {
+            let all = new Array<string>(names.length);
+            for (i in 0..names.length) { all.push(names[i]); }
+            return self.createDataKey(all);
         }
         // Makes the key vault's unique index on keyAltNames, unless it is there.
         fn ensureIndex() {
