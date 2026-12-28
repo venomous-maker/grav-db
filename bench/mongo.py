@@ -85,6 +85,37 @@ if sys.argv[2:] == ["tx"]:
     end()
     sys.exit()
 
+if sys.argv[2:] == ["enc"]:
+    try:
+        from pymongo.encryption import Algorithm, ClientEncryption
+        crypt = ClientEncryption({"local": {"key": os.urandom(96)}}, "gravdb_bench.vault", client, c.codec_options)
+    except pymongo.errors.ConfigurationError as e:
+        sys.exit(f"no explicit encryption here: {e}")
+    key = crypt.create_data_key("local")
+
+    def insert_encrypted():
+        for i in range(2000):
+            c.insert_one({**person(i), "ssn": crypt.encrypt(f"ssn {i}", Algorithm.AEAD_AES_256_CBC_HMAC_SHA_512_Deterministic, key_id=key),
+                          "note": crypt.encrypt(f"a note on {i}", Algorithm.AEAD_AES_256_CBC_HMAC_SHA_512_Random, key_id=key)})
+
+    def find_decrypted():
+        n = 0
+        for d in c.find(batch_size=1000):
+            i = d["_id"]
+            assert crypt.decrypt(d["ssn"]) == f"ssn {i}" and crypt.decrypt(d["note"]) == f"a note on {i}"
+            n += 1
+        assert n == 2000, n
+
+    def insert_plain():
+        for i in range(2000):
+            c.insert_one({**person(i), "ssn": f"ssn {i}", "note": f"a note on {i}"})
+
+    report("encrypt, insertOne, 2,000", best(rounds, empty, insert_encrypted))
+    report("find, decrypt, 2,000", best(rounds, none, find_decrypted))
+    report("insertOne, 2,000, plain", best(rounds, empty, insert_plain))
+    end()
+    sys.exit()
+
 report("20,000 insertOne", best(rounds, empty, insert_one))
 report("insertMany of 100,000", best(rounds, empty, insert_many))
 report("find all 100,000", best(rounds, none, find_all))

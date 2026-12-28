@@ -6,7 +6,7 @@
 //
 // Each time is the best of 5 rounds (or of as many as the first argument says). It uses, and drops,
 // the database gravdb_bench. The second argument "tx" times transactions instead, which need a
-// replica set.
+// replica set, and "enc" explicit encryption, which needs libmongocrypt (and pymongocrypt there).
 import "std"
 import "../src/db.grav"
 use db.*
@@ -45,6 +45,28 @@ fn main() {
         }))
         assert(c.countDocuments() == 10000 as long, "documents are missing")
         s.close()
+        end()
+        return
+    }
+
+    if (args.size() > 1 && args[1] == "enc") {
+        let crypt = new ClientEncryption(client, "gravdb_bench.vault", ClientEncryption.generateMasterKey())
+        let key = crypt.createDataKey()
+        report("encrypt, insertOne, 2,000", best(rounds, empty, fn() {
+            for (i in 0..2000) {
+                c.insertOne(person(i).set("ssn", crypt.encrypt("ssn ${i}", ClientEncryption.DETERMINISTIC, keyId: key)).set("note", crypt.encrypt("a note on ${i}", ClientEncryption.RANDOM, keyId: key)))
+            }
+        }))
+        report("find, decrypt, 2,000", best(rounds, none, fn() {
+            let n = 0
+            for (d in c.find(batchSize: 1000)) {
+                let i = d.getInt("_id")
+                assert(crypt.decrypt(d.get("ssn") as BsonBinary) as string == "ssn ${i}" && crypt.decrypt(d.get("note") as BsonBinary) as string == "a note on ${i}", "wrong")
+                n += 1
+            }
+            assert(n == 2000, "${n}")
+        }))
+        report("insertOne, 2,000, plain", best(rounds, empty, fn() { for (i in 0..2000) { c.insertOne(person(i).set("ssn", "ssn ${i}").set("note", "a note on ${i}")) } }))
         end()
         return
     }
