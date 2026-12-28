@@ -6,6 +6,32 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- **MongoDB** (3.6 and later), with no client library: `MongoClient.open("mongodb://...")`,
+  databases, collections, cursors, aggregation, indexes and `runCommand`; SCRAM-SHA-256 and
+  SCRAM-SHA-1, TLS, write concerns and read preferences, and a client that threads share.
+  What the server refuses is a `MongoError` (a `DbError`), with `isDuplicateKey()`.
+- **MongoDB sessions and transactions:** `client.startSession()`, `session.withTransaction(fn)`,
+  `startTransaction`, `commitTransaction` and `abortTransaction`; every operation takes a `session:`. A
+  transaction that met another, or a new primary, is run again, and a commit whose answer was
+  lost is asked for again.
+- **MongoDB replica sets:** the members are found from any one of them, writes follow the
+  primary, and reads go where the read preference says. Writes of one statement and reads are
+  tried a second time after a connection fails or the primary changes, writes in a way that never makes them twice
+  (`retryWrites` and `retryReads`, on unless the URI says otherwise).
+- **MongoDB change streams:** `watch()` on a collection, a database or the client gives a
+  `MongoChangeStream`, which goes on by itself after a lost connection or a new primary, and from a
+  `resumeToken()` after the program was stopped.
+- **MongoDB sign-in** with a client certificate (`MONGODB-X509`), AWS credentials (`MONGODB-AWS`), an
+  access token (`MONGODB-OIDC`) and LDAP passwords (`PLAIN`), besides SCRAM; TLS client certificates
+  (`tlsCertificateKeyFile`, with an encrypted key too).
+- **MongoDB compression** with zstd, snappy and zlib (`compressors` in the URI; off without it).
+- **`mongodb+srv://`** URIs, through the std library's `DnsResolver`.
+- **MongoDB:** `bulkWrite`, `findOneAndUpdate`, `findOneAndReplace` and `findOneAndDelete`;
+  `within(ctx)` for deadlines and cancelling; commands are client spans when tracing.
+- **BSON** and Extended JSON v2: `BsonDocument` (which keeps its fields' order), `bson(...)`,
+  `Bson.encode`, `decode` and `parse`, `ObjectId`, `Decimal128` and the other types.
+- It needs grav 1.19.0 or later (it was 1.17.0).
+
 ## 0.4.1 (2026-12-18)
 
 - `withSession(change, body, undo)`: a session change that is put back (a lock, foreign
