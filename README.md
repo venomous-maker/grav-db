@@ -10,9 +10,8 @@ of its own, for documents rather than rows: see [MongoDB](#mongodb).
 
 ## Install
 
-grav-db needs a Grav compiler with `Decimal`, microsecond `DateTime`s,
-reflection that creates objects (`ClassInfo.create`), variadic methods and
-`Crypto.pbkdf2`: one newer than 1.24.0-beta.7.
+grav-db needs Grav 1.24.0-beta.8 or later (for variadic methods, `DynLib` and
+`Crypto.pbkdf2`).
 
 From GitHub:
 
@@ -36,11 +35,11 @@ import "grav-db"
 fn main() {
     let db = Sqlite.open("app.db")
     db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, age INTEGER)")
-    let id = db.insert("INSERT INTO users (email, age) VALUES (?, ?)", ["ada@example.com", 36])
-    for (row in db.query("SELECT email, age FROM users WHERE age > ?", [18])) {
+    let id = db.insert("INSERT INTO users (email, age) VALUES (?, ?)", "ada@example.com", 36)
+    for (row in db.query("SELECT email, age FROM users WHERE age > ?", 18)) {
         print(row.getString("email") + " " + "${row.getInt("age")}")
     }
-    db.transaction(fn() { db.execute("UPDATE users SET age = age + 1 WHERE id = ?", [id]) })
+    db.transaction(fn() { db.execute("UPDATE users SET age = age + 1 WHERE id = ?", id) })
 }
 ```
 
@@ -55,7 +54,8 @@ SQLite needs the system's `libsqlite3`, MySQL a client library (`libmariadb`,
 as in Debian's `libmariadb3`, or `libmysqlclient`) and PostgreSQL `libpq`
 (`libpq5`). Each is loaded when the first connection is made;
 `Sqlite.available()`, `MySql.available()` and `Postgres.available()` say
-whether it could be. MongoDB needs no library: grav-db speaks its protocol itself. (Two of its extras
+whether it could be, and opening one that could not is a `StateError` with the
+system's reason. MongoDB needs no library: grav-db speaks its protocol itself. (Two of its extras
 do: [explicit encryption](#explicit-encryption) `libmongocrypt`, and [Kerberos](#kerberos) `libgssapi_krb5`.)
 
 ## The API
@@ -82,7 +82,11 @@ libpq's `host=... dbname=...` form. It waits 10 s at most for the server unless
 told otherwise, and talks UTF-8. A connection has `ping()`, `serverVersion()`
 and `changes()`; the server's NOTICEs are not printed.
 
-**Arguments** go in a list, one per `?`: numbers, bools, strings, `Bytes`,
+**Arguments** go one after the other or in a list, one per `?`:
+`query(sql, 18, "Ada")` or `query(sql, [18, "Ada"])`. An `Array<any>` is always
+the list, also a variable; an array of another type, such as an
+`Array<int>`, would be one argument, and SQL takes no arrays (`DbError`).
+They are numbers, bools, strings, `Bytes`,
 `DateTime`s, `Decimal`s, `JsonValue`s, `null` and `T?` values (an enum goes in
 as its number; a `DateTime` as its local time, `2024-02-28 09:30:15.250000`,
 with its zone for PostgreSQL so a `timestamptz` gets the exact moment; a
@@ -98,10 +102,10 @@ from where it goes (`Bytes` as bytea), so `SELECT ?` gives text back: write
 
 | Call | Gives |
 |------|-------|
-| `query(sql, args)` | a `ResultSet` of every row (`for (row in ...)`, `size()`, `get(i)`, `first()`) |
-| `queryOne(sql, args)` | the first row or `null` (reads no further) |
-| `queryValue(sql, args)` | the first column of the first row, or `null` |
-| `each(sql, args, fn(row))` | each row as it is read, nothing kept (for big results) |
+| `query(sql, args...)` | a `ResultSet` of every row (`for (row in ...)`, `size()`, `get(i)`, `first()`) |
+| `queryOne(sql, args...)` | the first row or `null` (reads no further) |
+| `queryValue(sql, args...)` | the first column of the first row, or `null` |
+| `each(sql, fn(row), args...)`, `each(sql, [args], fn(row))` | each row as it is read, nothing kept (for big results) |
 
 A `Row` gives `get(name)` (an `any`; `null` for SQL NULL), `at(i)`,
 `isNull(name)`, `getString`, `getInt` (a `long`), `getFloat`, `getBool`,
@@ -121,7 +125,7 @@ also parses a date held as text (`"2024-02-28 09:30"`).
 column's scale: `19.90` stays `19.90`): MySQL's DECIMAL, PostgreSQL's numeric,
 and what SQLite holds in a column declared DECIMAL or NUMERIC. A number a
 `Decimal` cannot hold (PostgreSQL's NaN, or more than 38 digits) stays a
-string. `getDecimal(name)` also converts whole numbers, floats and numeric
+string (in SQLite, a float stays a float). `getDecimal(name)` also converts whole numbers, floats and numeric
 text; `getFloat` gives the nearest float, and `getInt` the value when it is a
 whole number (a `ValueError` for `19.99`).
 
@@ -147,7 +151,7 @@ each value, converting where it fits (a DECIMAL's `"42"` into an `int`, MySQL's
 `1` into a `bool`), so a column's type need not match the field's exactly. Inside
 a generic `Repository<T>`, `reflect(T)` is the model class.
 
-**Writing.** `execute(sql, args)` returns the rows changed, `insert(sql, args)`
+**Writing.** `execute(sql, args...)` returns the rows changed, `insert(sql, args...)`
 the new row's id (0 when it inserted none, as with `ON CONFLICT DO NOTHING`), `exec(sql)` runs a script of statements without arguments.
 With a `RETURNING` clause (`... RETURNING id`; SQLite and PostgreSQL) `insert`
 returns the first column of the first row: use one for an upsert that may update
@@ -161,8 +165,8 @@ sends an INSERT whose `?`s are in the one tuple after VALUES as multi-row
 INSERTs of up to 512 KiB each; PostgreSQL pipelines the runs, 256 to a round
 trip; SQLite runs its prepared statement in a loop.
 
-**Prepared statements.** `prepare(sql)` parses once; `run(args)`,
-`query(args)`, `queryOne(args)` and `each(args, f)` reuse it; `close()` frees
+**Prepared statements.** `prepare(sql)` parses once; `run(args...)`,
+`query(args...)`, `queryOne(args...)` and `each(f, args...)` reuse it (each takes a list too); `close()` frees
 it. Connections also keep the statements they run prepared, so repeating the
 same SQL through `query` or `execute` costs no parsing (a call with the very
 same string, such as a literal, finds its statement without hashing the SQL).
@@ -220,7 +224,7 @@ PostgreSQL client libraries wait for their answers themselves.
 ```grav
 // an HTTP handler: stop when the client's request has ended
 pool.with(req.context(), fn(c: Connection) {
-    for (id in ids) { c.execute("UPDATE orders SET seen = 1 WHERE id = ?", [id]) }
+    for (id in ids) { c.execute("UPDATE orders SET seen = 1 WHERE id = ?", id) }
 })
 ```
 
@@ -569,7 +573,7 @@ they cannot read:
 ```typescript
 let master = new File("/etc/shop/master.key").readBytes()              // 96 bytes: ClientEncryption.generateMasterKey()
 let crypt = new ClientEncryption(client, "encryption.__keyVault", master)
-let key = crypt.createDataKey(["people"])                              // once
+let key = crypt.createDataKey("people")                                // once
 
 let ssn = crypt.encrypt("123-45-6789", ClientEncryption.DETERMINISTIC, keyAltName: "people")
 people.insertOne(bson("name", "Ada", "ssn", ssn))
@@ -583,7 +587,7 @@ encrypted is lost.
 
 | Call | Gives |
 |------|-------|
-| `createDataKey(names, material:, provider:)` | the new key's id, a UUID. Its names are its own: the key vault gets a unique index on them |
+| `createDataKey(names...)`, `createDataKey([names], material:, provider:)` | the new key's id, a UUID. Its names are its own: the key vault gets a unique index on them |
 | `encrypt(value, algorithm, keyId:)` or `(..., keyAltName:)` | a `BsonBinary` of subtype 6, for a document or a filter |
 | `decrypt(binary)` | the value, with its type |
 | `rewrapManyDataKey(filter, provider:)` | a `MongoBulkResult`: the data keys, encrypted anew with another master key |
@@ -701,6 +705,9 @@ The documents have 8 fields, one an array and one a document. [`bench/mongo.grav
 and [`bench/mongo.py`](bench/mongo.py) are the programs. A document is its BSON, so reading one is
 checking it once and copying it, and a field is decoded when it is asked for; a command goes out in
 one write.
+
+[`bench/bson.grav`](bench/bson.grav) times BSON alone, with no server, and [`bench/sql.grav`](bench/sql.grav)
+the SQL drivers: SQLite in memory, or the server whose URL it is given.
 
 A result keeps its values in one array, row after row (a `Row` is a view of its
 part), each row is filled in C, and arguments are bound in C. SQLite's
