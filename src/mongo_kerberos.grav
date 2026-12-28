@@ -1,0 +1,261 @@
+// mongo_kerberos.grav — signing in to MongoDB with Kerberos (the mechanism GSSAPI), through the
+// system's libgssapi_krb5. Only MongoDB Enterprise and Atlas have it.
+//
+//   // after `kinit ada@EXAMPLE.COM`; the @ of the name is written %40
+//   MongoClient.open("mongodb://ada%40EXAMPLE.COM@db.example.com/?authMechanism=GSSAPI")
+//
+// The library is loaded the first time it is needed; without it MongoKerberos.available() is false and
+// opening such a client is a StateError.
+import "std"
+import "std/net"
+import "bson.grav"
+import "mongo.grav"
+
+namespace db {
+
+    %{
+    #include <dlfcn.h>
+    #include <netdb.h>
+    #include <pthread.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <string.h>
+    #include <sys/socket.h>
+    /* What is used of gssapi.h (RFC 2744), which need not be installed. */
+    #if defined(__APPLE__) && defined(__x86_64__)
+    #pragma pack(push, 2)
+    #endif
+    typedef struct { uint32_t length; const void* elements; } grav_gss_oid;
+    typedef struct { size_t length; void* value; } grav_gss_buf;
+    typedef struct { size_t count; const grav_gss_oid* elements; } grav_gss_oids;
+    #if defined(__APPLE__) && defined(__x86_64__)
+    #pragma pack(pop)
+    #endif
+    enum { GRAV_GSS_CONTINUE = 1, GRAV_GSS_MUTUAL = 2, GRAV_GSS_SEQUENCE = 8, GRAV_GSS_INTEG = 32 };
+    static const grav_gss_oid grav_gss_krb5 = { 9, "\x2a\x86\x48\x86\xf7\x12\x01\x02\x02" };
+    static const grav_gss_oid grav_gss_user = { 10, "\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x01" };          /* a user's name */
+    static const grav_gss_oid grav_gss_service = { 10, "\x2a\x86\x48\x86\xf7\x12\x01\x02\x01\x04" };       /* service@host */
+    static const grav_gss_oid grav_gss_principal = { 10, "\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x01" };     /* service/host@REALM */
+    static struct {
+        uint32_t (*import_name)(uint32_t*, grav_gss_buf*, const grav_gss_oid*, void**);
+        uint32_t (*release_name)(uint32_t*, void**);
+        uint32_t (*acquire_cred)(uint32_t*, void*, uint32_t, const grav_gss_oids*, int, void**, void*, uint32_t*);
+        uint32_t (*acquire_cred_with_password)(uint32_t*, void*, grav_gss_buf*, uint32_t, const grav_gss_oids*, int, void**, void*, uint32_t*);
+        uint32_t (*release_cred)(uint32_t*, void**);
+        uint32_t (*init_sec_context)(uint32_t*, void*, void**, void*, const grav_gss_oid*, uint32_t, uint32_t, void*, grav_gss_buf*, void*, grav_gss_buf*, uint32_t*, uint32_t*);
+        uint32_t (*delete_sec_context)(uint32_t*, void**, grav_gss_buf*);
+        uint32_t (*wrap)(uint32_t*, void*, int, uint32_t, grav_gss_buf*, int*, grav_gss_buf*);
+        uint32_t (*unwrap)(uint32_t*, void*, grav_gss_buf*, grav_gss_buf*, int*, uint32_t*);
+        uint32_t (*release_buffer)(uint32_t*, grav_gss_buf*);
+        uint32_t (*display_status)(uint32_t*, uint32_t, int, const grav_gss_oid*, uint32_t*, grav_gss_buf*);
+    } grav_gss;
+    static int grav_gss_ok = 0;
+    static pthread_once_t grav_gss_once = PTHREAD_ONCE_INIT;
+    static void grav_gss_load(void) {
+        static const char* const names[] = { "libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi_krb5.dylib", 0 };
+        void* h = 0;
+        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+        if (!h) return;
+    #define GRAV_GSS_FN(name) *(void**)(&grav_gss.name) = dlsym(h, "gss_" #name)
+        GRAV_GSS_FN(import_name); GRAV_GSS_FN(release_name); GRAV_GSS_FN(acquire_cred); GRAV_GSS_FN(acquire_cred_with_password);
+        GRAV_GSS_FN(release_cred); GRAV_GSS_FN(init_sec_context); GRAV_GSS_FN(delete_sec_context); GRAV_GSS_FN(wrap);
+        GRAV_GSS_FN(unwrap); GRAV_GSS_FN(release_buffer); GRAV_GSS_FN(display_status);
+    #undef GRAV_GSS_FN
+        void** all = (void**)&grav_gss;
+        int ok = 1;
+        for (size_t i = 0; i < sizeof grav_gss / sizeof(void*); i++) if (!all[i]) ok = 0;
+        grav_gss_ok = ok;
+    }
+    static int grav_gss_ready(void) { pthread_once(&grav_gss_once, grav_gss_load); return grav_gss_ok; }
+
+    /* One side of a conversation. */
+    typedef struct { void* name; void* cred; void* ctx; } grav_gss_client;
+    static void grav_gss_tell(char* line, size_t n, uint32_t code, int kind) {
+        uint32_t min, more = 0;
+        do {
+            grav_gss_buf s = { 0, 0 };
+            if (grav_gss.display_status(&min, code, kind, &grav_gss_krb5, &more, &s) >> 16) return;
+            size_t at = strlen(line);
+            if (s.length) snprintf(line + at, n - at, "%s%.*s", at ? ": " : "", (int)s.length, (char*)s.value);
+            grav_gss.release_buffer(&min, &s);
+        } while (more);
+    }
+    /* What went wrong, in the library's words: "" when `maj` is no error. */
+    static const char* grav_gss_why(uint32_t maj, uint32_t min) {
+        char line[1000] = "";
+        if (maj >> 16) {
+            if ((maj >> 16 & 255) != 13 || !min) grav_gss_tell(line, sizeof line, maj, 1);      /* (13 says no more than "failure") */
+            if (min) grav_gss_tell(line, sizeof line, min, 2);
+            if (!line[0]) snprintf(line, sizeof line, "error %u, %u", maj, min);
+        }
+        return grav_strdup(line);
+    }
+    static const char* grav_gss_start(grav_gss_client* c, const char* target, int principal, const char* user, const char* password) {
+        uint32_t maj, min, no;
+        grav_gss_buf b = { strlen(target), (void*)target };
+        grav_gss_oids mechs = { 1, &grav_gss_krb5 };
+        maj = grav_gss.import_name(&min, &b, principal ? &grav_gss_principal : &grav_gss_service, &c->name);
+        if (maj >> 16) return grav_gss_why(maj, min);
+        void* who = 0;
+        grav_gss_buf u = { strlen(user), (void*)user };
+        maj = grav_gss.import_name(&min, &u, &grav_gss_user, &who);
+        if (maj >> 16) return grav_gss_why(maj, min);
+        if (password[0]) {
+            grav_gss_buf p = { strlen(password), (void*)password };
+            maj = grav_gss.acquire_cred_with_password(&min, who, &p, 0xffffffffu, &mechs, 1 /* to initiate */, &c->cred, 0, 0);
+        } else maj = grav_gss.acquire_cred(&min, who, 0xffffffffu, &mechs, 1, &c->cred, 0, 0);
+        const char* why = grav_gss_why(maj, min);
+        grav_gss.release_name(&no, &who);
+        return why;
+    }
+    static void grav_gss_end(grav_gss_client* c) {
+        uint32_t no;
+        if (c->ctx) grav_gss.delete_sec_context(&no, &c->ctx, 0);
+        if (c->cred) grav_gss.release_cred(&no, &c->cred);
+        if (c->name) grav_gss.release_name(&no, &c->name);
+        free(c);
+    }
+    /* The proper name of `host` as DNS has it: its last CNAME, or with `reverse` its address's name; `host` when it has none. */
+    static const char* grav_gss_canonical(const char* host, int reverse) {
+        struct addrinfo want, *all = 0;
+        char name[NI_MAXHOST] = "";
+        memset(&want, 0, sizeof want);
+        want.ai_protocol = IPPROTO_TCP;
+        want.ai_flags = AI_CANONNAME;
+        if (getaddrinfo(host, 0, &want, &all) || !all) return grav_strdup(host);
+        if (!reverse || getnameinfo(all->ai_addr, all->ai_addrlen, name, sizeof name, 0, 0, NI_NAMEREQD))
+            snprintf(name, sizeof name, "%s", all->ai_canonname ? all->ai_canonname : host);
+        freeaddrinfo(all);
+        return grav_strdup(name);
+    }
+    %}
+
+    // The client's side of a GSSAPI conversation with the service `target`.
+    class MongoGss {
+        private c: byte* = null                   // grav_gss_client*
+        private done: bool = false
+        constructor(target: string, principal: bool, user: string, password: string) {
+            self.c = %{ (grav_u8*)calloc(1, sizeof(grav_gss_client)) %} as byte*;
+            let why = %{ grav_gss_start((grav_gss_client*)self->c, target, principal, user, password) %} as string;
+            if (why != "") { self.close(); throw MongoKerberos.__bad(why); }
+        }
+        destructor() { self.close(); }
+        fn close() { if (self.c != null) { let c = self.c; self.c = null; %{ grav_gss_end((grav_gss_client*)c); %}; } }
+        // Whether both sides know each other.
+        fn isDone() -> bool { return self.done; }
+        // The next token for the server, after its `token` (null at first). Kerberos's own servers may be asked in this.
+        fn step(token: Bytes) -> Bytes {
+            let c = self.c;
+            let p: byte* = token == null ? null : token.rawData();
+            let n = token == null ? 0 : token.size();
+            let out = new Bytes();
+            let why = %{ ({
+                grav_gss_client* grav_c = (grav_gss_client*)c;
+                grav_gss_buf grav_in = { (size_t)n, p }, grav_o = { 0, 0 };
+                uint32_t grav_min = 0, grav_no, grav_flags = 0;
+                uint32_t grav_maj = grav_gss.init_sec_context(&grav_min, grav_c->cred, &grav_c->ctx, grav_c->name, &grav_gss_krb5,
+                    GRAV_GSS_MUTUAL | GRAV_GSS_SEQUENCE | GRAV_GSS_INTEG, 0, 0, n ? &grav_in : 0, 0, &grav_o, &grav_flags, 0);
+                const char* grav_w = grav_gss_why(grav_maj, grav_min);
+                self->done = !(grav_maj >> 16) && !(grav_maj & GRAV_GSS_CONTINUE);
+                p = (grav_u8*)grav_o.value; n = (int)grav_o.length;
+                if (self->done && (grav_flags & (GRAV_GSS_MUTUAL | GRAV_GSS_INTEG)) != (GRAV_GSS_MUTUAL | GRAV_GSS_INTEG)) {
+                    grav_str_free(grav_w);
+                    grav_w = grav_strdup("the server did not prove who it is");
+                }
+                (void)grav_no;
+                grav_w; }) %} as string;
+            out.appendRaw(p, n);
+            %{ grav_gss_buf grav_b = { (size_t)n, p }; uint32_t grav_m; if (grav_b.value) grav_gss.release_buffer(&grav_m, &grav_b); %};
+            if (why != "") { throw MongoKerberos.__bad(why); }
+            return out;
+        }
+        // Signs `m` for the server, or (`open`) checks and opens what it signed.
+        private fn turn(m: Bytes, open: bool) -> Bytes {
+            let c = self.c;
+            let p = m.rawData();
+            let n = m.size();
+            let out = new Bytes();
+            let why = %{ ({
+                grav_gss_client* grav_c = (grav_gss_client*)c;
+                grav_gss_buf grav_in = { (size_t)n, p }, grav_o = { 0, 0 };
+                uint32_t grav_min = 0;
+                uint32_t grav_maj = open ? grav_gss.unwrap(&grav_min, grav_c->ctx, &grav_in, &grav_o, 0, 0)
+                                         : grav_gss.wrap(&grav_min, grav_c->ctx, 0, 0, &grav_in, 0, &grav_o);
+                p = (grav_u8*)grav_o.value; n = (int)grav_o.length;
+                grav_gss_why(grav_maj, grav_min); }) %} as string;
+            out.appendRaw(p, n);
+            %{ grav_gss_buf grav_b = { (size_t)n, p }; uint32_t grav_m; if (grav_b.value) grav_gss.release_buffer(&grav_m, &grav_b); %};
+            if (why != "") { throw MongoKerberos.__bad(why); }
+            return out;
+        }
+        fn wrap(m: Bytes) -> Bytes { return self.turn(m, false); }
+        fn unwrap(m: Bytes) -> Bytes { return self.turn(m, true); }
+    }
+
+    // Kerberos sign-in. The user is a principal ("ada@EXAMPLE.COM"), whose ticket is in the credential cache (kinit
+    // puts it there; KRB5CCNAME names another), or is asked for with the password when there is one.
+    class MongoKerberos {
+        // Whether libgssapi_krb5 is here.
+        static fn available() -> bool { return %{ grav_gss_ready() %} as bool; }
+        static fn __need() { if (!MongoKerberos.available()) { throw new StateError("authMechanism GSSAPI needs the system's Kerberos library, libgssapi_krb5.so.2 (Debian's libgssapi-krb5-2), which is not here"); } }
+        static fn __bad(why: string) -> MongoError { return MongoAuth.bad("Kerberos: " + why); }
+
+        // Sets an authMechanismProperties of a URI; false when it is not one of these.
+        static fn __property(o: MongoOptions, name: string, v: string) -> bool {
+            switch (name) {
+                case "SERVICE_NAME": o.kerberosServiceName = v
+                case "SERVICE_REALM": o.kerberosServiceRealm = v
+                case "SERVICE_HOST": o.kerberosServiceHost = v
+                case "CANONICALIZE_HOST_NAME": o.kerberosCanonicalize = v == "true" ? "forwardAndReverse" : v == "false" ? "none" : v
+                default: return false
+            }
+            if (v == "") { throw new ValueError("the MongoDB URI's " + name + " has no value"); }
+            return true;
+        }
+        static fn __check(o: MongoOptions) {
+            let c = o.kerberosCanonicalize;
+            if (c != "none" && c != "forward" && c != "forwardAndReverse") { throw new ValueError("CANONICALIZE_HOST_NAME is none, forward or forwardAndReverse, not '" + c + "'"); }
+            if (o.kerberosServiceName == "" || Str.indexOfAny(o.kerberosServiceName, "@/") >= 0) { throw new ValueError("not a Kerberos service name: '" + o.kerberosServiceName + "'"); }
+        }
+        static fn __canonical(host: string, how: string) -> string {
+            if (how == "none") { return host; }
+            let reverse = how == "forwardAndReverse";
+            return Str.lower(%{ grav_gss_canonical(host, reverse) %} as string);
+        }
+        // The service on `address`: "mongodb@db1.example.com", or with a realm its principal, "mongodb/db1.example.com@REALM".
+        static fn __target(o: MongoOptions, address: string) -> string {
+            let host = o.kerberosServiceHost;
+            if (host == "") { let h = MongoOptions.__hostOf(address); host = h.isSocket() ? "localhost" : h.host; }
+            host = MongoKerberos.__canonical(host, o.kerberosCanonicalize);
+            return o.kerberosServiceRealm == "" ? o.kerberosServiceName + "@" + host : o.kerberosServiceName + "/" + host + "@" + o.kerberosServiceRealm;
+        }
+
+        // Signs `c` in (RFC 4752).
+        static fn __signIn(c: MongoConnection, o: MongoOptions) {
+            let g = new MongoGss(MongoKerberos.__target(o, c.address), o.kerberosServiceRealm != "", o.user, o.password);
+            try {
+                let r = c.command("$external", bson("saslStart", 1, "mechanism", "GSSAPI", "payload", g.step(null), "autoAuthorize", 1), "saslStart");
+                let id = r.get("conversationId");
+                let turns = 0;
+                while (!g.isDone()) {
+                    turns += 1;
+                    if (turns > 10) { throw MongoKerberos.__bad("the server does not come to an end"); }
+                    r = MongoKerberos.go(c, id, g.step(MongoKerberos.payload(r)));
+                }
+                // The server says which kinds of protection it has for what follows, as a bit each, and how long a message may
+                // be. The answer picks none (that is TLS's work) and names the user to act as.
+                let offer = g.unwrap(MongoKerberos.payload(r));
+                if (offer.size() != 4 || (offer[0] & 1) == 0) { throw MongoKerberos.__bad("the server wants a protection of its messages that MongoDB does not have"); }
+                MongoAuth.finished(MongoKerberos.go(c, id, g.wrap(Bytes.fromHex("01000000").appendString(o.user))));
+            } finally { g.close(); }
+        }
+        private static fn go(c: MongoConnection, id: any, token: Bytes) -> BsonDocument {
+            return c.command("$external", bson("saslContinue", 1, "conversationId", id, "payload", token), "saslContinue");
+        }
+        private static fn payload(r: BsonDocument) -> Bytes {
+            let p = r.get("payload");
+            if (!(p is Bytes) || (p as Bytes).isEmpty() || r.getBool("done")) { throw MongoKerberos.__bad("the server ended the conversation before its time"); }
+            return p as Bytes;
+        }
+    }
+}

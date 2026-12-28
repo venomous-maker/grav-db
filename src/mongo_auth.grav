@@ -1,6 +1,6 @@
 // mongo_auth.grav — the ways of signing in to MongoDB that are not SCRAM: a client certificate
 // (MONGODB-X509), a password as it is (PLAIN, for LDAP), AWS credentials (MONGODB-AWS) and a token
-// (MONGODB-OIDC); and the certificate a TLS client shows.
+// (MONGODB-OIDC); Kerberos is in mongo_kerberos.grav; and the certificate a TLS client shows.
 import "std"
 import "std/net"
 import "bson.grav"
@@ -57,21 +57,22 @@ namespace db {
         }
 
         // Whether `mechanism` is one of these, whose users are not in a database of the server's.
-        static fn outside(mechanism: string) -> bool { return mechanism == "MONGODB-X509" || mechanism == "PLAIN" || mechanism == "MONGODB-AWS" || mechanism == "MONGODB-OIDC"; }
+        static fn outside(mechanism: string) -> bool { return mechanism == "MONGODB-X509" || mechanism == "PLAIN" || mechanism == "MONGODB-AWS" || mechanism == "MONGODB-OIDC" || mechanism == "GSSAPI"; }
         static fn knows(mechanism: string) -> bool { return mechanism == "SCRAM-SHA-256" || mechanism == "SCRAM-SHA-1" || MongoAuth.outside(mechanism); }
 
         // Throws a ValueError when what `o` says of signing in does not go together.
         static fn check(o: MongoOptions) {
             let m = o.authMechanism;
             if (m == "") { return; }
-            if (!MongoAuth.knows(m)) { throw new ValueError("authMechanism " + m + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC and PLAIN are"); }
-            if ((m == "PLAIN" || !MongoAuth.outside(m)) && o.user == "") { throw new ValueError("authMechanism " + m + " needs a user"); }
+            if (!MongoAuth.knows(m)) { throw new ValueError("authMechanism " + m + " is not supported: SCRAM-SHA-256, SCRAM-SHA-1, MONGODB-X509, MONGODB-AWS, MONGODB-OIDC, GSSAPI and PLAIN are"); }
+            if ((m == "PLAIN" || m == "GSSAPI" || !MongoAuth.outside(m)) && o.user == "") { throw new ValueError("authMechanism " + m + " needs a user"); }
             if (!MongoAuth.outside(m)) { return; }
             if (m != "PLAIN" && o.authSource != "" && o.authSource != "$external") { throw new ValueError("authMechanism " + m + " goes with authSource $external, not " + o.authSource); }
             if ((m == "MONGODB-X509" || m == "MONGODB-OIDC") && o.password != "") { throw new ValueError("authMechanism " + m + " takes no password"); }
             if (m == "MONGODB-X509" && !o.tls) { throw new ValueError("authMechanism MONGODB-X509 needs tls=true, and a certificate"); }
             if (m == "MONGODB-X509" && o.tlsContext == null && o.tlsCertificateKeyFile == "") { throw new ValueError("authMechanism MONGODB-X509 needs tlsCertificateKeyFile"); }
             if (m == "MONGODB-AWS" && (o.user == "") != (o.password == "")) { throw new ValueError("authMechanism MONGODB-AWS takes an access key and its secret as user and password, or neither"); }
+            if (m == "GSSAPI") { MongoKerberos.__check(o); }
             if (m == "MONGODB-OIDC" && o.oidcToken == null) { throw new ValueError("authMechanism MONGODB-OIDC needs MongoOptions.oidcToken: a function that gives a token"); }
         }
 
@@ -88,10 +89,11 @@ namespace db {
                 MongoAuth.finished(c.command(o.__authSource(), bson("saslStart", 1, "mechanism", m, "payload", b), "saslStart"));
             }
             else if (m == "MONGODB-AWS") { MongoAuth.aws(c, o); }
+            else if (m == "GSSAPI") { MongoKerberos.__signIn(c, o); }
             else { MongoAuth.oidc(c, o, keys, lock); }
         }
-        private static fn finished(r: BsonDocument) { if (!r.getBool("done")) { throw MongoAuth.bad("the server does not finish"); } }
-        private static fn bad(why: string) -> MongoError { return new MongoError("signing in to the server failed: " + why, 18, "AuthenticationFailed", "saslContinue"); }
+        static fn finished(r: BsonDocument) { if (!r.getBool("done")) { throw MongoAuth.bad("the server does not finish"); } }
+        static fn bad(why: string) -> MongoError { return new MongoError("signing in to the server failed: " + why, 18, "AuthenticationFailed", "saslContinue"); }
 
         // ── OIDC ─────────────────────────────────────────────────────────────────
         private static fn oidc(c: MongoConnection, o: MongoOptions, keys: HashMap<string, Bytes>, lock: Mutex) {
