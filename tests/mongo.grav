@@ -14,7 +14,7 @@ static int t_pids[32], t_pidn;
 static char t_dir[200];
 /* However the tests end, the servers they started do too, and their files go. */
 static void t_stop(void) {
-    for (int i = 0; i < t_pidn; i++) if (t_pids[i]) kill(t_pids[i], SIGTERM);
+    for (int i = 0; i < t_pidn; i++) if (t_pids[i]) kill(t_pids[i], SIGKILL);      /* (nothing of theirs is kept) */
     for (int i = 0; i < t_pidn; i++) if (t_pids[i]) waitpid(t_pids[i], 0, 0);
     if (!t_dir[0]) return;
     pid_t p = fork();
@@ -272,6 +272,16 @@ test "Grav's own values go in" {
     assertEq(refused(fn() { g.getArray("i") }), "field 'i' is not an array: it holds Int32")
 }
 
+test "documents and arrays from variadic methods" {
+    let d = BsonDocument.of("name", "Ada", "tags", Bson.array("a", 2, null), "in", BsonDocument.of())
+    assert(d == bson("name", "Ada", "tags", bsonArray("a", 2, null), "in", new BsonDocument()))
+    let more: Array<any> = ["age", 37, "name", "Eve"]
+    assertEq(d.add(...more).add().toString(), "{\"name\":\"Eve\",\"tags\":[\"a\",2,null],\"in\":{},\"age\":37}")
+    assertEq(bson(...more).toString(), BsonDocument.of(...more).toString())
+    for (bad in [fn() { BsonDocument.of("a") }, fn() { BsonDocument.of(1, 2) }, fn() { d.add("a", 1, "b") }, fn() { bson("a", 1, null, 2) }]) { assert(refused(bad) != "") }
+    assert(!d.has("a"))
+}
+
 test "ObjectIds" {
     let id = ObjectId.parse("57E193D7a9cc81b4027498b5")
     assertEq(id.toString(), "57e193d7a9cc81b4027498b5")
@@ -422,7 +432,8 @@ test "URIs are read as the specification says" {
                  "mongodb://u:p@ss@h", "mongodb://u:p:q@h", "mongodb://:p@h", "mongodb://u:%zz@h", "mongodb://u:%@h", "mongodb://u:%00@h", "mongodb+srv://h:1", "mongodb://h/a%20b", "mongodb://h/a.b",
                  "mongodb://h/?tls=maybe", "mongodb://h/?w", "mongodb://h/?w=", "mongodb://h/?maxPoolSize=-1", "mongodb://h/?maxPoolSize=99999999999", "mongodb://h/?w=0&journal=true",
                  "mongodb://h/?readPreference=any", "mongodb://h/?readPreference=primary&readPreferenceTags=a:b", "mongodb://h/?readPreferenceTags=ab&readPreference=nearest",
-                 "mongodb://a,b/?directConnection=true", "mongodb://h/?loadBalanced=true", "mongodb://h/?tlsAllowInvalidHostnames=true",
+                 "mongodb://a,b/?directConnection=true", "mongodb://h/?loadBalanced=yes", "mongodb://a,b/?loadBalanced=true", "mongodb://h/?loadBalanced=true&replicaSet=x",
+                 "mongodb://h/?directConnection=true&loadBalanced=true", "mongodb://h/?tlsAllowInvalidHostnames=true",
                  "mongodb://h/?authMechanism=PLAIN", "mongodb://h/?authMechanism=GSSAPI", "mongodb://h/?authMechanism=SCRAM-SHA-1", "mongodb://h/?authMechanism=MONGODB-X509",
                  "mongodb://h/?authMechanism=MONGODB-X509&tls=true", "mongodb://u:p@h/?authMechanism=MONGODB-X509&tls=true&tlsCertificateKeyFile=x",
                  "mongodb://h/?authMechanism=MONGODB-X509&tls=true&tlsCertificateKeyFile=x&authSource=admin", "mongodb://u@h/?authMechanism=MONGODB-AWS",
@@ -1472,7 +1483,7 @@ test "mongodb+srv URIs" {
     assertEq("${o.srvHost} ${o.tls} ${o.hosts.size()} ${o.user} ${o.password} ${o.database}", "cluster.example.com true 0 u p@ shop")
     assertEq(MongoOptions.parse("mongodb+srv://a.b.c/?tls=false").tls, false)
     for (bad in ["mongodb+srv://", "mongodb+srv://a.b.c:27017", "mongodb+srv://a.b.c,d.e.f", "mongodb+srv://a..c", "mongodb+srv://a.b.c/?directConnection=true",
-                 "mongodb+srv://a.b.c/?srvMaxHosts=-1", "mongodb+srv://a.b.c/?srvMaxHosts=1&replicaSet=x", "mongodb://a.b.c/?srvMaxHosts=1", "mongodb://a.b.c/?srvServiceName=x"]) {
+                 "mongodb+srv://a.b.c/?srvMaxHosts=-1", "mongodb+srv://a.b.c/?srvMaxHosts=1&replicaSet=x", "mongodb://a.b.c/?srvMaxHosts=1", "mongodb://a.b.c/?srvServiceName=x", "mongodb+srv://a.b.c/?srvMaxHosts=1&loadBalanced=true"]) {
         assert(refused(fn() { MongoOptions.parse(bad) }) != "", bad)
     }
     assert(!Str.contains(refused(fn() { MongoOptions.parse("mongodb+srv://u:hunter2:x/y@a.b.c") }), "hunter2"))
@@ -1490,6 +1501,7 @@ test "mongodb+srv URIs" {
     add("badtxt.example.com", ["db1.example.com:1"], ["authSource=a&w=0"])
     add("emptytxt.example.com", ["db1.example.com:1"], ["authSource"])
     add("lb.example.com", ["db1.example.com:1"], ["loadBalanced=true"])
+    add("lbs.example.com", ["db1.example.com:1", "db2.example.com:1"], ["loadBalanced=true"])
     add("noport.example.com", ["db1.example.com:0"], [])
     add("many.example.com", ["a.example.com:1", "b.example.com:1", "c.example.com:1", "d.example.com:1"], [])
     srv.put("_shop._tcp.good.example.com", ["shop.example.com:5"])
@@ -1510,9 +1522,14 @@ test "mongodb+srv URIs" {
     assertEq(ask("mongodb+srv://many.example.com/?srvMaxHosts=9").hosts.size(), 4)
     for ((name, why) in [("outside.example.com", "db.evil.com"), ("alike.example.com", "not in its domain"), ("bare.example.com", "not in its domain"), ("twobad.com", "not in its domain"),
                          ("twosame.com", "not in its domain"), ("manytxt.example.com", "2 TXT records"), ("badtxt.example.com", "other than authSource"), ("emptytxt.example.com", "without a value"),
-                         ("lb.example.com", "not supported"), ("noport.example.com", "without a port"), ("nothing.example.com", "DNS has no servers"),
+                         ("noport.example.com", "without a port"), ("nothing.example.com", "DNS has no servers"),
                          ("good.example.com/?srvMaxHosts=1", "replica set")]) {
         let m = refused(fn() { ask("mongodb+srv://" + name) })
+        assert(Str.contains(m, why), name + ": " + m)
+    }
+    assert(ask("mongodb+srv://lb.example.com").loadBalanced && !ask("mongodb+srv://lb.example.com/?loadBalanced=false").loadBalanced)
+    for ((name, why) in [("lbs.example.com", "one host"), ("lb.example.com/?replicaSet=x", "replica set"), ("lb.example.com/?srvMaxHosts=1", "srvMaxHosts")]) {
+        let m = refused(fn() { MongoClient.connect(ask("mongodb+srv://" + name)) })
         assert(Str.contains(m, why), name + ": " + m)
     }
     // All the way to a server, where names under localhost are this machine.
@@ -2343,4 +2360,652 @@ test "mongodb+srv: a replica set found through a name server, over TLS" {
     let strict = MongoOptions.parse("mongodb+srv://db.set.localhost/?serverSelectionTimeoutMS=1500")
     strict.dns = at
     assert(mongoError(fn() { MongoClient.connect(strict) }) != null)
+}
+
+// ── behind a load balancer ───────────────────────────────────────────────────
+
+%{
+#include <sys/socket.h>
+%}
+// One connection through the balancer: the client's side, and its server's.
+class Link {
+    public to: int
+    public a: TcpStream
+    public b: TcpStream
+    constructor(to: int, a: TcpStream, b: TcpStream) { self.to = to; self.a = a; self.b = b }
+    fn cut() { let x = self.a.fileno(); let y = self.b.fileno(); %{ shutdown(x, SHUT_RDWR); shutdown(y, SHUT_RDWR); %}; }
+}
+// A TCP load balancer: each connection goes to the next of `ports`, after a line that says whose it is (the PROXY
+// protocol, version 1), without which a mongos's loadBalancerPort takes none.
+class LoadBalancer {
+    public port: int
+    // Has the next command to a server (or its next answer) end the connection instead of coming through.
+    public dropCommand: Array<AtomicInt> = [new AtomicInt(0), new AtomicInt(0)]
+    public dropAnswer: Array<AtomicInt> = [new AtomicInt(0), new AtomicInt(0)]
+    // Connections made to each.
+    public made: Array<AtomicInt> = [new AtomicInt(0), new AtomicInt(0)]
+    private l: TcpListener
+    private t: Thread
+    private links: Array<Link> = new Array<Link>()
+    private lock: Mutex = new Mutex()
+    private turn: AtomicInt = new AtomicInt(0)
+    constructor(ports: Array<int>) {
+        self.l = TcpListener.bind("127.0.0.1", 0)
+        self.port = self.l.port()
+        self.t = Thread.spawn(fn() {
+            let all = new Array<Thread>()
+            while (true) {
+                let a: TcpStream = null
+                try { a = self.l.accept() } catch (e: NetError) { break }
+                let to = (self.turn.increment() % ports.size()) as int
+                let b = TcpStream.connect("127.0.0.1", ports[to], 5000)
+                b.writeBytes(Bytes.fromString("PROXY TCP4 127.0.0.1 127.0.0.1 ${b.localPort()} ${self.port}\r\n"))
+                a.setNoDelay(true)
+                b.setNoDelay(true)
+                self.made[to].increment()
+                let k = new Link(to, a, b)
+                self.lock.lock()
+                self.links.push(k)
+                self.lock.unlock()
+                all.push(Thread.spawn(fn() {
+                    let back = Thread.spawn(fn() { self.pump(k, k.b, k.a, self.dropAnswer[k.to]) })
+                    self.pump(k, k.a, k.b, self.dropCommand[k.to])
+                    back.join()
+                    self.lock.lock()
+                    for (i in 0..self.links.size()) { if (%{ self->links->data[i] == k %} as bool) { self.links.removeAt(i); break } }
+                    self.lock.unlock()
+                    k.a.close()
+                    k.b.close()
+                }))
+            }
+            for (x in all) { x.join() }
+        })
+    }
+    private fn pump(k: Link, from: TcpStream, to: TcpStream, drop: AtomicInt) {
+        try {
+            while (true) {
+                let b = from.readBytes(65536)
+                if (b.isEmpty() || drop.compareAndSet(1, 0)) { break }
+                to.writeBytes(b)
+            }
+        } catch (e: IOError) { }                   // (the other side has gone)
+        k.cut()
+    }
+    // Ends every connection to server `to` (-1: to all).
+    fn cut(to: int) {
+        self.lock.lock()
+        for (k in self.links) { if (to < 0 || k.to == to) { k.cut() } }
+        self.lock.unlock()
+    }
+    fn uri(rest: string = "") -> string { return "mongodb://127.0.0.1:${self.port}/shop?loadBalanced=true" + rest }
+    fn stop() { self.l.close(); self.cut(-1); self.t.join() }
+}
+// A balancer in front of two mongos, or null.
+fn balanced() -> LoadBalancer {
+    if (!Servers.has("mongod") || !Servers.has("mongos")) { return null }
+    replica("config", ["--configsvr"])
+    replica("shard", ["--shardsvr"])
+    let ports = new Array<int>()
+    for (m in ["mongosA", "mongosB"]) {
+        if (!Servers.ports.containsKey(m)) {
+            Servers.ports.put(m + "-lb", Net.freePort())
+            Servers.start(m, ["--configdb", "config/127.0.0.1:${Servers.ports.get("config")}", "--setParameter", "enableTestCommands=1", "--setParameter", "loadBalancerPort=${Servers.ports.get(m + "-lb")}"])
+        }
+        ports.push(Servers.ports.get(m + "-lb"))
+    }
+    let c = MongoClient.open(uri("mongosA"))
+    c.database("admin").runCommand(bson("addShard", "shard/127.0.0.1:${Servers.ports.get("shard")}"))
+    c.close()
+    return new LoadBalancer(ports)
+}
+fn filled(c: MongoClient, name: string, n: int) -> MongoCollection {
+    let k = c.database().collection(name)
+    k.drop()
+    let docs = new Array<BsonDocument>()
+    for (i in 0..n) { docs.push(bson("_id", i, "n", 0)) }
+    k.insertMany(docs)
+    return k
+}
+
+test "load balancer: a client knows what it is talking to" {
+    let said = new Array<BsonDocument>()
+    let service: Array<any> = [null]                                       // (an array, for the server's thread to see it change)
+    let f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+        said.push(b)
+        let h = hello()
+        if (service[0] != null) { h.set("serviceId", service[0]) }
+        return k == 0 ? message(id, h.toBytes()) : null
+    })
+    let e = mongoError(fn() { MongoClient.open(f.uri("/?loadBalanced=true")) })
+    assertEq("${e.code} ${e.codeName} ${Str.contains(e.message(), "loadBalancerPort")}", "354 LoadBalancerSupportMismatch true")
+    assert(said[0].getBool("loadBalanced"))
+    MongoClient.open(f.uri()).close()
+    assert(!said[1].has("loadBalanced"))
+    service[0] = "me"                                                         // (not an ObjectId)
+    assertEq(mongoError(fn() { MongoClient.open(f.uri("/?loadBalanced=true")) }).code, 354)
+    service[0] = new ObjectId()
+    let o = MongoOptions.parse(f.uri())
+    o.loadBalanced = true
+    let c = MongoClient.connect(o)
+    assertEq(c.servers().get("127.0.0.1:${f.port}"), "load balancer")
+    c.close()
+    // The connection fails after hello, in the middle of signing in.
+    assertEq(mongoError(fn() { MongoClient.open(Str.replace(f.uri("/?loadBalanced=true&authMechanism=PLAIN"), "//", "//u:p@")) }).code, 9001)
+    f.stop()
+    o.replicaSet = "x"
+    assertEq(refused(fn() { MongoClient.connect(o) }), "loadBalanced does not go with a replica set")
+}
+
+test "load balancer: documents, cursors and transactions through two mongos" {
+    let lb = balanced()
+    if (lb == null) { return }
+    assertEq(mongoError(fn() { MongoClient.open(uri("mongosA", "?loadBalanced=true")) }).code, 354)       // (not its loadBalancerPort)
+    let c = MongoClient.open(lb.uri())
+    assertEq(Str.join(known(c, "load balancer"), " "), "127.0.0.1:${lb.port}")
+    let k = filled(c, "balanced", 1000)
+    assertEq("${k.updateMany(bson("_id", bson("$lt", 10)), bson("$inc", bson("n", 5)))} ${k.deleteOne(bson("_id", 999))} ${k.countDocuments()}", "matched 10, modified 10 1 999")
+    assertEq(k.withReadPreference(new ReadPreference("secondaryPreferred")).findById(3).getInt("n"), 5 as long)
+    k.insertOne(bson("_id", 999, "n", 0))
+    // A cursor's id means something to its own mongos only, so each has to stay on its connection. Four at once, two to each.
+    let curs = new Array<MongoCursor>()
+    for (_i in 0..4) { curs.push(k.find(sort: bson("_id", 1), batchSize: 10)) }
+    assert(lb.made[0].get() >= 2 && lb.made[1].get() >= 2, "both are used")
+    let a = MongoClient.open(uri("mongosA"))
+    let b = MongoClient.open(uri("mongosB"))
+    let knows = fn(m: MongoClient, cur: MongoCursor) -> bool {
+        return mongoError(fn() { m.database("shop").runCommand(bson("getMore", new BsonLong(cur.cursorId()), "collection", "balanced", "batchSize", 1)) }) == null
+    }
+    let probe = k.find(batchSize: 10)
+    assert(knows(a, probe) != knows(b, probe), "one of the two has it")
+    probe.close()
+    assertEq(c.idleCount(), c.opened() - 4)
+    for (i in 0..1000) { for (cur in curs) { assertEq(cur.next().getInt("_id"), i as long) } if (i % 100 == 0) { k.findById(i) } }
+    for (cur in curs) { assert(!cur.hasNext() && !cur.isOpen()) }
+    assertEq(c.idleCount(), c.opened())
+    // Left before its end: closed on its own server, and the connection is free again.
+    let early = fn() { for (d in k.find(batchSize: 2)) { if (d.getInt("_id") >= 5) { break } } }
+    early()
+    early()
+    assertEq("${openCursors(a)} ${openCursors(b)} ${c.idleCount() == c.opened()}", "0 0 true")
+    // A cursor that the server knows no more.
+    let gone = k.find(batchSize: 2)
+    for (m in [a, b]) { m.database("shop").runCommand(bson("killCursors", "balanced", "cursors", bsonArray(new BsonLong(gone.cursorId())))) }
+    assertEq(mongoError(fn() { gone.toArray() }).codeName, "CursorNotFound")
+    assertEq("${c.idleCount() == c.opened()} ${k.aggregate([bson("$match", bson("n", 5))], batchSize: 3).toArray().size()} ${c.database().collectionNames().contains("balanced")}", "true 10 true")
+
+    // Transactions.
+    let s = c.startSession()
+    let add = fn() { k.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s) }
+    for (_i in 0..4) {
+        s.withTransaction(fn() {
+            add()
+            assertEq(k.findById(0).getInt("n"), 5 as long)                 // (outside of it, on another connection)
+            assertEq(k.find(batchSize: 100, session: s).toArray().size(), 1000)
+            add()
+        })
+    }
+    assertEq(k.findById(1).getInt("n"), 13 as long)
+    s.startTransaction()
+    add()
+    assertEq(c.idleCount(), c.opened() - 1)
+    s.abortTransaction()
+    assertEq("${c.idleCount() == c.opened()} ${k.findById(1).getInt("n")}", "true 13")
+    s.startTransaction()
+    add()
+    s.commitTransaction()
+    assertEq(c.idleCount(), c.opened() - 1)                                // (it may be committed again)
+    s.commitTransaction()
+    k.findById(1, session: s)
+    assertEq(c.idleCount(), c.opened())
+    // An error in it that is not passing leaves it where it is.
+    s.startTransaction()
+    add()
+    assertEq(mongoError(fn() { k.find(bson("$bad", 1), session: s) }).code, 2)
+    assertEq(c.idleCount(), c.opened() - 1)
+    s.close()
+    assertEq("${c.idleCount() == c.opened()} ${k.findById(1).getInt("n")}", "true 14")
+
+    // Connections that are kept are gone from the pool, and it says so.
+    let two = MongoClient.open(lb.uri("&maxPoolSize=2&waitQueueTimeoutMS=100"))
+    let q = two.database().collection("balanced")
+    let held = q.find(batchSize: 2)
+    let t = two.startSession()
+    t.startTransaction()
+    q.findById(1, session: t)
+    assertEq(mongoError(fn() { q.findById(1) }).message(), "no connection became free in 100 ms: all 2 are in use, 1 by cursors, 1 by transactions and 0 by other operations")
+    held = null
+    assertEq(q.findById(1).getInt("n"), 14 as long)
+    t.close()
+    // Deadlines, and closing the client while a cursor is open.
+    held = q.within(Context.withTimeout(150)).find(batchSize: 2)
+    Thread.sleepMs(200)
+    assert(refused(fn() { held.toArray() }) != "")
+    assertEq(two.idleCount(), two.opened())
+    held = q.find(batchSize: 2)
+    two.close()
+    held.close()
+    c.close()
+    a.close()
+    b.close()
+    lb.stop()
+}
+
+test "load balancer: a dropped connection takes only those to its own server along" {
+    let lb = balanced()
+    if (lb == null) { return }
+    let c = MongoClient.open(lb.uri())
+    let k = filled(c, "dropped", 100)
+    // Six connections, three to each server.
+    let six = fn() {
+        let curs = new Array<MongoCursor>()
+        while (curs.size() < 6 || c.idleCount() > 0) { curs.push(k.find(batchSize: 2)) }
+        for (cur in curs) { cur.close() }
+    }
+    six()
+    assertEq("${c.opened()} ${c.idleCount()} ${lb.made[0].get()} ${lb.made[1].get()}", "6 6 3 3")
+    // A command is lost with its connection: tried again on the other server; the two others to the first are closed.
+    lb.dropCommand[0].set(1)
+    for (i in 0..20) { assertEq(k.findById(i).getInt("_id"), i as long); k.updateOne(bson("_id", i), bson("$inc", bson("n", 1))) }
+    let turns = 0
+    while (lb.dropCommand[0].get() == 1) { let cur = k.find(batchSize: 2); k.findById(turns); cur.close(); turns += 1; assert(turns < 100) }
+    assertEq("${c.idleCount()} ${c.opened()}", "3 6")
+    // An answer is lost: the write was made, and is not made twice.
+    six()
+    lb.dropAnswer[1].set(1)
+    let n = 0
+    while (lb.dropAnswer[1].get() == 1) { let cur = k.find(batchSize: 2, limit: 3); k.updateOne(bson("_id", 50), bson("$inc", bson("n", 1))); n += 1; cur.close(); assert(n < 100) }
+    k.updateOne(bson("_id", 50), bson("$inc", bson("n", 1)))
+    assertEq(k.findById(50).getInt("n"), (n + 1) as long)
+    // A cursor whose connection goes is lost, and gives its place back.
+    let cur = k.find(batchSize: 2)
+    cur.next()
+    cur.next()
+    lb.cut(-1)
+    let e = mongoError(fn() { cur.next() })
+    assert(e.isNetwork(), e.message())
+    assertEq("${cur.isOpen()} ${k.countDocuments()} ${c.idleCount()}", "false 100 1")
+    // A transaction is run again from its beginning.
+    let s = c.startSession()
+    let runs = 0
+    s.withTransaction(fn() {
+        runs += 1
+        k.updateOne(bson("_id", 60), bson("$inc", bson("n", 1)), session: s)
+        if (runs == 1) { lb.cut(-1) }
+        k.updateOne(bson("_id", 61), bson("$inc", bson("n", 1)), session: s)
+    })
+    assertEq("${runs} ${k.findById(60).getInt("n")} ${k.findById(61).getInt("n")}", "2 1 1")
+    // The commit's answer is lost: asked for again on another connection, maybe of the other server.
+    for (i in 0..4) {
+        s.startTransaction()
+        k.updateOne(bson("_id", 62), bson("$inc", bson("n", 1)), session: s)
+        for (d in lb.dropAnswer) { d.set(1) }
+        let failed = mongoError(fn() { s.commitTransaction() })
+        for (d in lb.dropAnswer) { d.set(0) }
+        if (failed != null) { assert(failed.hasLabel("UnknownTransactionCommitResult"), failed.message()); s.commitTransaction() }
+        assertEq(k.findById(62).getInt("n"), (i + 1) as long)
+    }
+    s.close()
+    // A change stream goes on by itself.
+    let w = k.watch(maxAwaitMs: 100)
+    k.insertOne(bson("_id", 1000))
+    assertEq(w.next().path("documentKey._id") as long, 1000 as long)
+    lb.cut(-1)
+    k.insertOne(bson("_id", 1001))
+    assertEq(w.next().path("documentKey._id") as long, 1001 as long)
+    w.close()
+    // Threads, with connections going all the while.
+    let done = new AtomicInt(0)
+    let all = new Array<Thread>()
+    for (t in 0..4) {
+        all.push(Thread.spawn(fn() {
+            for (i in 0..40) {
+                try { let m = 0; for (d in k.find(bson("_id", bson("$lt", 100)), batchSize: 9)) { m += 1 } assertEq(m, 100); done.increment() }
+                catch (e: MongoError) { assert(e.isNetwork(), e.message()) }
+            }
+        }))
+    }
+    for (i in 0..5) { Thread.sleepMs(20); lb.cut(i % 2) }
+    for (t in all) { t.join() }
+    assert(done.get() > 100, "${done.get()}")
+    k.countDocuments()
+    c.close()
+    lb.stop()
+}
+
+// ── Kerberos ─────────────────────────────────────────────────────────────────
+
+%{
+#include <dlfcn.h>
+#include <time.h>
+#if defined(__has_include)
+#if __has_include(<krb5.h>) && __has_include(<gssapi/gssapi.h>)
+#include <krb5.h>
+#include <gssapi/gssapi.h>
+#define T_KRB 1
+#endif
+#endif
+static char t_krb_line[400];
+#ifdef T_KRB
+/* What a KDC would do, without one: a ticket for `ada` to `service`, made with a key that goes into the keytab. (The
+   library reads both, and the server's side below opens the ticket with that key, as a real server does.) */
+static const char* t_krb_forge(const char* service, int first) {
+    void* h = dlopen("libkrb5.so.3", RTLD_NOW | RTLD_LOCAL);
+    void* hc = dlopen("libk5crypto.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (!h || !hc) return "no libkrb5";
+#define F(lib, name) __typeof__(name)* p_##name = (__typeof__(name)*)dlsym(lib, #name); if (!p_##name) return "libkrb5 has no " #name
+    F(h, krb5_init_context); F(h, krb5_free_context); F(h, krb5_parse_name); F(h, krb5_kt_default); F(h, krb5_kt_add_entry); F(h, krb5_kt_close);
+    F(h, krb5_cc_default); F(h, krb5_cc_initialize); F(h, krb5_cc_store_cred); F(h, krb5_cc_close); F(h, krb5_free_principal); F(h, krb5_free_data);
+    F(h, krb5_free_keyblock_contents); F(hc, krb5_c_make_random_key);
+    int (*encrypt)(krb5_context, const krb5_keyblock*, krb5_ticket*) = (int (*)(krb5_context, const krb5_keyblock*, krb5_ticket*))dlsym(h, "krb5_encrypt_tkt_part");
+    int (*encode)(const krb5_ticket*, krb5_data**) = (int (*)(const krb5_ticket*, krb5_data**))dlsym(h, "encode_krb5_ticket");
+    if (!encrypt || !encode) return "libkrb5 cannot make tickets";
+#undef F
+    krb5_context c; krb5_principal me = 0, srv = 0; krb5_keyblock key, one; krb5_ccache cc = 0; krb5_keytab kt = 0;
+    krb5_creds cr; krb5_ticket t; krb5_enc_tkt_part part; krb5_keytab_entry e; krb5_data* der = 0;
+    memset(&cr, 0, sizeof cr); memset(&t, 0, sizeof t); memset(&part, 0, sizeof part); memset(&e, 0, sizeof e);
+    int r;
+#define T(x) if ((r = (int)(x))) { snprintf(t_krb_line, sizeof t_krb_line, "%s: %d", #x, r); return t_krb_line; }
+    T(p_krb5_init_context(&c));
+    T(p_krb5_parse_name(c, "ada@TEST.GRAV", &me)); T(p_krb5_parse_name(c, service, &srv));
+    T(p_krb5_c_make_random_key(c, ENCTYPE_AES256_CTS_HMAC_SHA1_96, &key)); T(p_krb5_c_make_random_key(c, ENCTYPE_AES256_CTS_HMAC_SHA1_96, &one));
+    T(p_krb5_kt_default(c, &kt)); e.principal = srv; e.vno = 1; e.key = key; T(p_krb5_kt_add_entry(c, kt, &e));
+    part.flags = TKT_FLG_INITIAL | TKT_FLG_PRE_AUTH; part.session = &one; part.client = me; part.transited.tr_type = 1;
+    part.times.authtime = part.times.starttime = (krb5_timestamp)time(0) - 60; part.times.endtime = (krb5_timestamp)time(0) + 3600;
+    t.server = srv; t.enc_part2 = &part; T(encrypt(c, &key, &t)); t.enc_part.kvno = 1; T(encode(&t, &der));
+    cr.client = me; cr.server = srv; cr.keyblock = one; cr.times = part.times; cr.ticket_flags = part.flags; cr.ticket = *der;
+    T(p_krb5_cc_default(c, &cc)); if (first) T(p_krb5_cc_initialize(c, cc, me)); T(p_krb5_cc_store_cred(c, cc, &cr));
+#undef T
+    free(t.enc_part.ciphertext.data);
+    p_krb5_free_data(c, der); p_krb5_free_keyblock_contents(c, &key); p_krb5_free_keyblock_contents(c, &one);
+    p_krb5_cc_close(c, cc); p_krb5_kt_close(c, kt); p_krb5_free_principal(c, me); p_krb5_free_principal(c, srv); p_krb5_free_context(c);
+    return "";
+}
+/* The server's side of the conversation: what 0 accept, 1 wrap, 2 unwrap; the token it makes, malloc'ed. -1 when refused. */
+static gss_ctx_id_t t_gss_ctx;
+static int t_gss(int what, grav_u8* p, int n, grav_u8** out) {
+    void* h = dlopen("libgssapi_krb5.so.2", RTLD_NOW | RTLD_LOCAL);
+    __typeof__(gss_accept_sec_context)* accept_ = (__typeof__(gss_accept_sec_context)*)dlsym(h, "gss_accept_sec_context");
+    __typeof__(gss_wrap)* wrap_ = (__typeof__(gss_wrap)*)dlsym(h, "gss_wrap");
+    __typeof__(gss_unwrap)* unwrap_ = (__typeof__(gss_unwrap)*)dlsym(h, "gss_unwrap");
+    __typeof__(gss_release_buffer)* release_ = (__typeof__(gss_release_buffer)*)dlsym(h, "gss_release_buffer");
+    __typeof__(gss_delete_sec_context)* delete_ = (__typeof__(gss_delete_sec_context)*)dlsym(h, "gss_delete_sec_context");
+    OM_uint32 maj = 0, min, no;
+    gss_buffer_desc in = { (size_t)n, p }, o = { 0, 0 };
+    if (what == 3 || what == 0) if (t_gss_ctx) delete_(&no, &t_gss_ctx, 0);
+    if (what == 0) maj = accept_(&min, &t_gss_ctx, 0, &in, 0, 0, 0, &o, 0, 0, 0);
+    if (what == 1) maj = wrap_(&min, t_gss_ctx, 0, 0, &in, 0, &o);
+    if (what == 2) maj = unwrap_(&min, t_gss_ctx, &in, &o, 0, 0);
+    *out = (grav_u8*)malloc(o.length + 1);
+    memcpy(*out, o.value ? o.value : "", o.length);
+    int len = (int)o.length;
+    release_(&no, &o);
+    return maj ? -1 : len;
+}
+#else
+static const char* t_krb_forge(const char* service, int first) { return "no krb5.h or gssapi.h"; }
+static int t_gss(int what, grav_u8* p, int n, grav_u8** out) { return -1; }
+#endif
+%}
+fn gss(what: int, b: Bytes) -> Bytes {
+    let p = b.rawData()
+    let n = b.size()
+    let out: byte* = null
+    let len = %{ t_gss(what, p, n, &out) %} as int
+    let r: Bytes = null
+    if (len >= 0) { r = new Bytes(); r.appendRaw(out, len) }
+    %{ free(out); %};
+    return r
+}
+
+test "signing in: Kerberos (GSSAPI) URIs" {
+    let o = MongoOptions.parse("mongodb://ada%40EXAMPLE.COM@db1.example.com/shop?authMechanism=GSSAPI")
+    assertEq("${o.user} ${o.__authSource()} ${MongoKerberos.__target(o, "db1.example.com:27017")}", "ada@EXAMPLE.COM $external mongodb@db1.example.com")
+    // (in either order)
+    o = MongoOptions.parse("mongodb://ada:pw@h/?authMechanismProperties=SERVICE_NAME:other,service_host:Svc.example.com,CANONICALIZE_HOST_NAME:none&authMechanism=GSSAPI&authSource=$external")
+    assertEq("${o.password} ${MongoKerberos.__target(o, "h:1")}", "pw other@Svc.example.com")
+    o = MongoOptions.parse("mongodb://ada@[::1]:5/?authMechanism=GSSAPI&authMechanismProperties=SERVICE_REALM:OTHER.COM")
+    assertEq("${MongoKerberos.__target(o, "[::1]:5")} ${MongoKerberos.__target(o, "/tmp/mongodb-27017.sock")}", "mongodb/::1@OTHER.COM mongodb/localhost@OTHER.COM")
+    for ((v, how) in [("true", "forwardAndReverse"), ("false", "none"), ("forward", "forward"), ("forwardAndReverse", "forwardAndReverse"), ("none", "none")]) {
+        assertEq(MongoOptions.parse("mongodb://ada@h/?authMechanism=GSSAPI&authMechanismProperties=CANONICALIZE_HOST_NAME:" + v).kerberosCanonicalize, how)
+    }
+    for (bad in ["mongodb://h/?authMechanism=GSSAPI", "mongodb://ada@h/?authMechanism=GSSAPI&authSource=admin", "mongodb://ada@h/?authMechanism=GSSAPI&authMechanismProperties=CANONICALIZE_HOST_NAME:yes",
+                 "mongodb://ada@h/?authMechanism=GSSAPI&authMechanismProperties=SERVICE_NAME:", "mongodb://ada@h/?authMechanism=GSSAPI&authMechanismProperties=SERVICE_NAME:a%40b",
+                 "mongodb://ada@h/?authMechanism=GSSAPI&authMechanismProperties=OTHER:x", "mongodb://ada:p@h/?authMechanism=PLAIN&authMechanismProperties=SERVICE_NAME:x", "mongodb://ada:p@h/?authMechanismProperties=SERVICE_REALM:x"]) {
+        assert(refused(fn() { MongoOptions.parse(bad) }) != "", bad)
+    }
+    // Names that DNS does not have stay as they are.
+    assertEq(MongoKerberos.__canonical("LocalHost", "forward"), "localhost")
+    assertEq("${MongoKerberos.__canonical("No.Such.Host.invalid", "forwardAndReverse")} ${MongoKerberos.__canonical("Kept", "none")}", "no.such.host.invalid Kept")
+    assert(MongoKerberos.__canonical("127.0.0.1", "forwardAndReverse") != "")
+}
+
+test "signing in: the Kerberos (GSSAPI) conversation, against a fake server" {
+    if (!MongoKerberos.available()) { print("(no libgssapi_krb5 here: skipping)"); return }
+    let d = Servers.folder()
+    new File(d + "/krb5.conf").write("[libdefaults]\ndefault_realm = TEST.GRAV\ndns_canonicalize_hostname = false\ndns_lookup_kdc = false\ndns_lookup_realm = false\n")
+    for ((k, v) in [("KRB5_CONFIG", d + "/krb5.conf"), ("KRB5_KTNAME", "FILE:" + d + "/keytab"), ("KRB5CCNAME", "FILE:" + d + "/nocache"), ("KRB5RCACHENAME", "none:")]) { OS.setEnv(k, v) }
+    // The server's part: how it answers, and what it was told in the end.
+    let layers: Array<string> = ["01000400"]                               // (arrays, for the server's thread to see them change)
+    let hasty: Array<bool> = [false]
+    let user: Array<string> = [""]
+    let first: Array<BsonDocument> = [null]
+    let f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+        if (k == 0) { return message(id, hello().toBytes()) }
+        let say = fn(p: Bytes, done: bool) -> Bytes { return message(id, bson("conversationId", 7, "done", done, "payload", p, "ok", 1).toBytes()) }
+        let no = fn(why: string) -> Bytes { return message(id, bson("ok", 0, "code", 18, "codeName", "AuthenticationFailed", "errmsg", why).toBytes()) }
+        let p = b.getBytes("payload")
+        if (k == 1) {
+            first[0] = b
+            if (hasty[0]) { return say(new Bytes(), true) }
+            let r = gss(0, p)
+            return r == null ? no("not a good ticket") : say(r, false)
+        }
+        if (b.getInt("conversationId") != 7) { return no("which conversation?") }
+        if (k == 2) { return p.isEmpty() ? say(gss(1, Bytes.fromHex(layers[0])), false) : no("more than was asked") }
+        let last = gss(2, p)
+        if (last == null || last.slice(0, 4).toHex() != "01000000") { return no("a bad end") }
+        user[0] = last.slice(4, last.size()).toString()
+        return say(new Bytes(), true)
+    })
+    let open = fn(who: string, props: string) { MongoClient.open(Str.replace(f.uri("/?authMechanism=GSSAPI" + (props == "" ? "" : "&authMechanismProperties=" + props)), "//", "//" + who + "@")).close() }
+    let why = fn(who: string, props: string) -> string {
+        let e = mongoError(fn() { open(who, props) })
+        assertEq("${e.code} ${e.codeName}", "18 AuthenticationFailed")
+        return e.message()
+    }
+    // Without a ticket: the library says what is missing.
+    let m = why("ada%40TEST.GRAV", "")
+    assert(Str.contains(m, "Kerberos: ") && Str.contains(m, "ada@TEST.GRAV") && Str.contains(m, "cache"), m)
+    m = why("ada%40TEST.GRAV:hunter2", "")                                     // (a password, and nobody to ask)
+    assert(Str.contains(m, "KDC") && Str.contains(m, "TEST.GRAV") && !Str.contains(m, "hunter2"), m)
+
+    // With tickets that this test made itself: there is no KDC here.
+    OS.setEnv("KRB5CCNAME", "FILE:" + d + "/cache")
+    let made = ""
+    for (i, service in ["mongodb/127.0.0.1@TEST.GRAV", "other/svc.example.com@TEST.GRAV", "mongodb/svc.example.com@OTHER.GRAV"]) {
+        if (made == "") { made = %{ grav_strdup(t_krb_forge(service, i == 0)) %} as string }
+    }
+    if (made != "") { print("(cannot make a ticket here: " + made + "; skipping the conversation)"); f.stop(); return }
+    open("ada%40TEST.GRAV", "")
+    assertEq("${user[0]} ${first[0].getString("mechanism")} ${first[0].getString("$db")} ${first[0].getInt("autoAuthorize")}", "ada@TEST.GRAV GSSAPI $external 1")
+    user[0] = ""
+    open("ada%40TEST.GRAV", "SERVICE_NAME:other,SERVICE_HOST:svc.example.com")
+    open("ada%40TEST.GRAV", "SERVICE_REALM:OTHER.GRAV,SERVICE_HOST:svc.example.com")
+    assertEq(user[0], "ada@TEST.GRAV")
+    // Somebody whose ticket this is not, and a service there is no ticket for.
+    m = why("bob%40TEST.GRAV", "")
+    assert(Str.contains(m, "bob@TEST.GRAV") || Str.contains(m, "principal"), m)
+    m = why("ada%40TEST.GRAV", "SERVICE_NAME:none")
+    assert(Str.contains(m, "Kerberos: "), m)
+    // Servers that are not right: one that cannot leave messages as they are, one that lets anyone in, one that cannot open the ticket.
+    layers[0] = "06000400"
+    assert(Str.contains(why("ada%40TEST.GRAV", ""), "protection"))
+    layers[0] = "01"
+    assert(Str.contains(why("ada%40TEST.GRAV", ""), "protection"))
+    layers[0] = "01000400"
+    hasty[0] = true
+    assert(Str.contains(why("ada%40TEST.GRAV", ""), "before its time"))
+    hasty[0] = false
+    new File(d + "/keytab").delete()
+    assertEq(why("ada%40TEST.GRAV", ""), "not a good ticket")
+    f.stop()
+    gss(3, new Bytes())
+}
+
+// ── client-side encryption ───────────────────────────────────────────────────
+
+test "encryption: values go in and out, and the server sees none of them" {
+    let client = server()
+    if (client == null) { return }
+    if (!ClientEncryption.available()) { print("(no libmongocrypt here: skipping)"); return }
+    let vault = client.database("keys").collection("vault")
+    vault.drop()
+    let master = ClientEncryption.generateMasterKey()
+    let crypt = new ClientEncryption(client, "keys.vault", master)
+    let D = ClientEncryption.DETERMINISTIC
+    let R = ClientEncryption.RANDOM
+    let key = crypt.createDataKey(["people", "staff"])
+    assertEq("${key.subtype} ${key.data.size()} ${vault.countDocuments()}", "4 16 1")
+    let index = vault.listIndexes()[1]
+    assertEq("${index.getDocument("key")} ${index.getBool("unique")} ${index.getDocument("partialFilterExpression")}", "{\"keyAltNames\":1} true {\"keyAltNames\":{\"$exists\":true}}")
+    assert(mongoError(fn() { crypt.createDataKey(["staff"]) }).isDuplicateKey())
+    let plain = crypt.createDataKey()                                      // (several may have no name)
+    crypt.createDataKey()
+    let kept = vault.findById(key)
+    assert(kept.path("masterKey.provider") as string == "local" && kept.getBytes("keyMaterial").size() > 96)
+
+    // Every type there and back, both ways where there are both.
+    let all = everything()
+    let both = 0
+    for ((name, v) in all) {
+        if (v == null || v is BsonMinKey || v is BsonMaxKey) { assert(refused(fn() { crypt.encrypt(v, R, keyId: key) }) != "", name); continue }
+        let e = crypt.encrypt(v, R, keyId: key)
+        assertEq("${e.subtype} ${e.data[0]} ${e.data.slice(1, 17) == key.data}", "6 2 true", name)
+        assertEq(bson("v", crypt.decrypt(e)), bson("v", v), name)
+        let can = refused(fn() {
+            let f = crypt.encrypt(v, D, keyId: key)
+            assertEq(f.data[0], 1, name)
+            assert(f == crypt.encrypt(v, D, keyAltName: "staff"), name)
+            assertEq(bson("v", crypt.decrypt(f)), bson("v", v), name)
+        })
+        if (can == "") { both += 1 } else { assert(Str.contains(" double doc array yes no dec scoped ", " " + name + " "), name + ": " + can) }
+    }
+    assert(both >= 12, "${both}")
+    assert(!(crypt.encrypt("x", R, keyId: key) == crypt.encrypt("x", R, keyId: key)))
+    let big = Str.repeat("é", 500000)
+    assertEq(crypt.decrypt(crypt.encrypt(big, R, keyId: key)) as string == big, true)
+
+    // Stored and found again. The collection takes nothing but encrypted fields: the server checks it.
+    let db = client.database("shop")
+    db.collection("secret").drop()
+    let people = db.createCollection("secret", bson("validator", bson("$jsonSchema", bson("bsonType", "object", "required", bsonArray("ssn"), "properties", bson("ssn", bson("encrypt", new BsonDocument()))))))
+    for (i in 0..20) { people.insertOne(bson("_id", i, "ssn", crypt.encrypt("ssn ${i % 10}", D, keyId: key), "note", crypt.encrypt("note ${i}", R, keyAltName: "people"))) }
+    assertEq(mongoError(fn() { people.insertOne(bson("ssn", "ssn 1")) }).code, 121)
+    assertEq(mongoError(fn() { people.insertOne(bson("ssn", new BsonBinary(Bytes.fromHex("0102"), 0))) }).code, 121)
+    let found = people.find(bson("ssn", crypt.encrypt("ssn 3", D, keyId: key)), sort: bson("_id", 1)).toArray()
+    assertEq(found.size(), 2)
+    assertEq("${crypt.decrypt(found[1].get("ssn") as BsonBinary)} ${crypt.decrypt(found[1].get("note") as BsonBinary)}", "ssn 3 note 13")
+    assertEq(people.countDocuments(bson("note", crypt.encrypt("note 3", R, keyId: key))), 0 as long)
+    // An int32 is not an int64 with the same value, to who can only see the bytes.
+    assert(!(crypt.encrypt(5, D, keyId: key) == crypt.encrypt(new BsonLong(5), D, keyId: key)))
+
+    // On the wire: 05 "ssn" 00, the length, 06.
+    let heard: Bytes = null
+    let f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+        if (k == 0) { return message(id, hello().toBytes()) }
+        heard = b.getDocument("filter").toBytes()
+        return message(id, bson("cursor", bson("id", new BsonLong(0), "ns", "x.y", "firstBatch", bsonArray()), "ok", 1).toBytes())
+    })
+    let e = crypt.encrypt("ssn 3", D, keyId: key)
+    let fc = MongoClient.open(f.uri())
+    fc.database("x").collection("y").find(bson("ssn", e)).toArray()
+    fc.close()
+    f.stop()
+    assertEq(heard.slice(4, 14).toHex(), "0573736e00" + new Bytes().appendUintLE(e.data.size(), 4).toHex() + "06")
+    assert(heard.slice(14, 14 + e.data.size()) == e.data)
+
+    // What is refused: another master key, a changed value, a key that is not there, and nonsense.
+    let other = new ClientEncryption(client, "keys.vault", ClientEncryption.generateMasterKey())
+    let bad = fn(f: fn()) -> string { try { f() } catch (e: MongoCryptError) { return e.message() } return "" }
+    let m = bad(fn() { other.decrypt(e) })
+    assert(Str.contains(m, "HMAC"), m)
+    assert(Str.contains(bad(fn() { other.encrypt("x", D, keyId: key) }), "HMAC"))
+    let changed = new BsonBinary(e.data.copy(), 6)
+    changed.data[40] = changed.data[40] ^ 1
+    m = bad(fn() { crypt.decrypt(changed) })
+    assert(Str.contains(m, "HMAC"), m)
+    assert(bad(fn() { crypt.decrypt(new BsonBinary(e.data.slice(0, 20), 6)) }) != "")
+    assert(bad(fn() { crypt.decrypt(new BsonBinary(new Bytes(), 6)) }) != "")
+    assert(bad(fn() { crypt.encrypt("x", D, keyId: BsonBinary.uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8")) }) != "")
+    assert(bad(fn() { crypt.encrypt("x", D, keyAltName: "nobody") }) != "")
+    assert(bad(fn() { crypt.createDataKey(provider: "local:other") }) != "")
+    for (g in [fn() { crypt.encrypt("x", "AES", keyId: key) }, fn() { crypt.encrypt("x", D) }, fn() { crypt.encrypt("x", D, keyId: key, keyAltName: "people") },
+               fn() { crypt.encrypt("x", D, keyId: e) }, fn() { crypt.decrypt(key) }, fn() { new ClientEncryption(client, "keys", master) },
+               fn() { new ClientEncryption(client, "keys.vault", new Bytes(5)) }]) {
+        let wrong = false
+        try { g() } catch (e: ValueError) { wrong = true }
+        assert(wrong)
+    }
+    // Threads share one.
+    let good = new AtomicInt(0)
+    let threads = new Array<Thread>()
+    for (t in 0..4) {
+        threads.push(Thread.spawn(fn() { for (i in 0..50) { if (crypt.decrypt(crypt.encrypt("${t} ${i}", D, keyId: i % 2 == 0 ? key : plain)) as string == "${t} ${i}") { good.increment() } } }))
+    }
+    for (t in threads) { t.join() }
+    assertEq(good.get(), 200 as long)
+}
+
+test "encryption: the specification's own value, and a new master key" {
+    let client = server()
+    if (client == null || !ClientEncryption.available()) { return }
+    let vault = client.database("keys").collection("datakeys")
+    vault.drop()
+    let old = ClientEncryption.generateMasterKey()
+    let crypt = new ClientEncryption(client, "keys.datakeys", old)
+    // (the "Custom Key Material Test" of MongoDB's client-side encryption specification)
+    let id = crypt.createDataKey(material: Base64.decodeBytes("xPTAjBRG5JiPm+d3fj6XLi2q5DMXUS/f1f+SMAlhhwkhDRL0kr8r9GDLIGTAGlvC+HVjSIgdL+RKwZCvpXSyxTICWSXTUYsWYPyu3IoHbuBZdmw2faM3WhcRIgbMReU5"))
+    let d = vault.findById(id)
+    vault.deleteOne(bson("_id", id))
+    let zero = new BsonBinary(Bytes.fromHex(Str.repeat("00", 16)), 4)
+    vault.insertOne(d.set("_id", zero))
+    let e = crypt.encrypt("test", ClientEncryption.DETERMINISTIC, keyId: zero)
+    assertEq(Base64.encodeBytes(e.data), "AQAAAAAAAAAAAAAAAAAAAAACz0ZOLuuhEYi807ZXTdhbqhLaS2/t9wLifJnnNYwiw79d75QYIZ6M/aYC1h9nCzCjZ7pGUpAuNnkUhnIXM3PjrA==")
+
+    // The master key is changed: what was encrypted is read with the new one alone, and with the old one no more.
+    crypt.createDataKey(["second"])
+    let fresh = ClientEncryption.generateMasterKey()
+    let named = new HashMap<string, Bytes>()
+    named.put("2027", fresh)
+    let mover = new ClientEncryption(client, "keys.datakeys", old, named)
+    assertEq(mover.rewrapManyDataKey(bson("keyAltNames", "nobody"), provider: "local:2027").modified, 0 as long)
+    assertEq(mover.rewrapManyDataKey(provider: "local:2027").modified, 2 as long)
+    assertEq(vault.countDocuments(bson("masterKey.provider", "local:2027")), 2 as long)
+    let after = new ClientEncryption(client, "keys.datakeys", ClientEncryption.generateMasterKey(), named)
+    assertEq("${after.decrypt(e)} ${after.encrypt("test", ClientEncryption.DETERMINISTIC, keyId: zero) == e}", "test true")
+    assert(refused(fn() { new ClientEncryption(client, "keys.datakeys", old).decrypt(e) }) != "")
+}
+
+// The system's libraries are hidden by files of the same names that are none, for another run of this test.
+test "Kerberos and encryption without their libraries" {
+    if (env("GRAVDB_NO_LIBRARIES") == "") {
+        let d = Servers.folder() + "/nolibs"
+        Dir.create(d)
+        for (n in ["libmongocrypt.so.0", "libmongocrypt.so", "libgssapi_krb5.so.2", "libgssapi_krb5.so"]) { new File(d + "/" + n).write("not a library") }
+        let r = new Command("/proc/${Process.pid()}/exe").env("LD_LIBRARY_PATH", d).env("GRAVDB_NO_LIBRARIES", "1").env("GRAV_TEST_FILTER", "without their libraries").timeoutMs(60000).run()
+        assert(r.ok() && Str.contains(r.stdout, "1 passed"), r.stdout + r.stderr)
+        return
+    }
+    assertEq("${ClientEncryption.available()} ${MongoKerberos.available()} '${ClientEncryption.version()}'", "false false ''")
+    let f = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return k == 0 ? message(id, hello().toBytes()) : null })
+    let c = MongoClient.open(f.uri())                                      // (which needs neither)
+    let why = ""
+    try { new ClientEncryption(c, "keys.vault", ClientEncryption.generateMasterKey()) } catch (e: StateError) { why = e.message() }
+    assert(Str.contains(why, "libmongocrypt.so.0"), why)
+    why = ""
+    MongoOptions.parse("mongodb://ada@h/?authMechanism=GSSAPI")
+    try { MongoClient.open("mongodb://ada@127.0.0.1:${f.port}/?authMechanism=GSSAPI") } catch (e: StateError) { why = e.message() }
+    assert(Str.contains(why, "libgssapi_krb5.so.2"), why)
+    c.close()
+    f.stop()
 }
