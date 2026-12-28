@@ -460,3 +460,37 @@ test "withSession: what is undone does not stop a reconnect; meanwhile nothing i
     assert(failed)
     admin.close()
 }
+
+test "arguments one after the other" {
+    let db = server()
+    if (db == null) { return }
+    db.exec("DROP TABLE IF EXISTS gdb_args; CREATE TABLE gdb_args (id INTEGER PRIMARY KEY, name TEXT, age INT)")
+    assertEq(db.execute("INSERT INTO gdb_args VALUES (?, ?, ?)", 1, "Ada", 36), 1 as long)
+    assertEq(db.execute("INSERT INTO gdb_args VALUES (?, ?, ?), (?, ?, ?)", 2, "Bob", null, 3, "Cy", 20), 2 as long)
+    assertEq(db.query("SELECT id FROM gdb_args WHERE age > ? AND name <> ?", 18, "Ada").toString(), "[{id: 3}]")
+    assertEq(db.queryOne("SELECT name FROM gdb_args WHERE id = ?", 2).getString("name"), "Bob")
+    assertEq(db.queryValue("SELECT name FROM gdb_args WHERE id = ?", 1) as string, "Ada")
+    let more: Array<any> = [18, 1]
+    assertEq(db.query("SELECT id FROM gdb_args WHERE age > ? AND id > ?", ...more).size(), 1)
+    let seen = ""
+    db.each("SELECT name FROM gdb_args WHERE id < ? ORDER BY id", fn(r: Row) { seen += r.getString("name") + " " }, 3)
+    db.each("SELECT name FROM gdb_args WHERE id = 3", fn(r: Row) { seen += r.getString("name") })
+    assertEq(seen, "Ada Bob Cy")
+    // One null is one argument, in either form.
+    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null), 1 as long)
+    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", [null]), 1 as long)
+    assertEq(db.queryValue("SELECT COUNT(*) FROM gdb_args WHERE age IS NULL") as long, 2 as long)
+    let st = db.prepare("SELECT name FROM gdb_args WHERE id = ?")
+    assertEq("${st.query(1).size()} ${st.queryOne(3).getString("name")} ${st.queryOne([3]).getString("name")}", "1 Cy Cy")
+    st.each(fn(r: Row) { seen = r.getString("name") }, 2)
+    assertEq(seen, "Bob")
+    st.close()
+    let put = db.prepare("UPDATE gdb_args SET name = ? WHERE id = ?")
+    assertEq(put.run("Dee", 2), 1 as long)
+    put.close()
+    let why = ""
+    try { db.query("SELECT id FROM gdb_args WHERE id = ?", 1, 2) } catch (e: DbError) { why = e.message() }
+    assertEq(why, "the SQL has 1 placeholder(s) but 2 argument(s) were given")
+    db.exec("DROP TABLE gdb_args")
+    db.close()
+}
