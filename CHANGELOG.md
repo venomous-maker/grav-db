@@ -24,13 +24,22 @@ compiler versions it builds with.
 - **MongoDB sign-in** with a client certificate (`MONGODB-X509`), AWS credentials (`MONGODB-AWS`), an
   access token (`MONGODB-OIDC`) and LDAP passwords (`PLAIN`), besides SCRAM; TLS client certificates
   (`tlsCertificateKeyFile`, with an encrypted key too).
+- **MongoDB load balancers** (`loadBalanced=true`): one address with several `mongos` behind it. Cursors and
+  transactions keep the connection they began on, and a connection that fails takes only those to its own
+  `mongos` along.
+- **MongoDB explicit encryption:** `ClientEncryption` encrypts and decrypts single values with a local master key
+  (`createDataKey`, `encrypt`, `decrypt`, `rewrapManyDataKey`), through the system's `libmongocrypt`, which is
+  needed for this only.
+- **MongoDB Kerberos sign-in** (`authMechanism=GSSAPI`) through the system's `libgssapi_krb5`, with `SERVICE_NAME`,
+  `SERVICE_HOST`, `SERVICE_REALM` and `CANONICALIZE_HOST_NAME`. Tested without a real KDC or MongoDB Enterprise.
+- Signing in to MongoDB with SCRAM takes about a sixth of the time: the key is derived by OpenSSL (`Crypto.pbkdf2`).
 - **MongoDB compression** with zstd, snappy and zlib (`compressors` in the URI; off without it).
 - **`mongodb+srv://`** URIs, through the std library's `DnsResolver`.
 - **MongoDB:** `bulkWrite`, `findOneAndUpdate`, `findOneAndReplace` and `findOneAndDelete`;
   `within(ctx)` for deadlines and cancelling; commands are client spans when tracing.
-- **BSON** and Extended JSON v2: `BsonDocument` (which keeps its fields' order), `bson(...)`,
-  `Bson.encode`, `decode` and `parse`, `ObjectId`, `Decimal128` and the other types.
-- It needs grav 1.19.0 or later (it was 1.17.0).
+- **BSON** and Extended JSON v2: `BsonDocument` (which keeps its fields' order), `bson(...)` or `BsonDocument.of(...)`,
+  `doc.add(...)`, `Bson.array(...)`, `Bson.encode`, `decode` and `parse`, `ObjectId`, `Decimal128` and the other types.
+- It needs a grav newer than 1.24.0-beta.7, for variadic methods and `Crypto.pbkdf2` (it was 1.17.0).
 
 ## 0.4.1 (2026-12-18)
 
