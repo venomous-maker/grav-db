@@ -1,0 +1,68 @@
+// What MongoDB costs through grav-db; bench/mongo.py does the same with pymongo. With a server
+// running ("mongodb://localhost" unless GRAV_DB_MONGO names another):
+//
+//   grav bench/mongo.grav -O2 -b -o /var/tmp/mongo-bench && /var/tmp/mongo-bench
+//   python3 bench/mongo.py
+//
+// Each time is the best of 5 rounds (or of as many as the first argument says). It uses, and drops,
+// the database gravdb_bench. The second argument "tx" times transactions instead, which need a
+// replica set.
+import "std"
+import "../src/db.grav"
+use db.*
+
+fn person(i: int) -> BsonDocument {
+    return bson("_id", i, "name", "user ${i}", "email", "user${i}@example.com", "age", i % 90, "score", i * 0.5, "active", i % 2 == 0,
+                "tags", bsonArray("a", "b", "c"), "address", bson("city", "Nairobi", "zip", i % 1000))
+}
+
+fn best(rounds: int, before: fn(), body: fn()) -> float {
+    let least = 1e9
+    for (_r in 0..rounds) {
+        before()
+        let t = Time.monotonicNs()
+        body()
+        least = Math.min(least, (Time.monotonicNs() - t) as float / 1e6)
+    }
+    return least
+}
+
+fn main() {
+    let args = Process.args()
+    let rounds = args.isEmpty() ? 5 : Format.toInt(args[0])
+    let client = MongoClient.open(env("GRAV_DB_MONGO") == "" ? "mongodb://localhost" : env("GRAV_DB_MONGO"))
+    let db = client.database("gravdb_bench")
+    let c = db.collection("people")
+    let none = fn() { }
+    let empty = fn() { c.drop(); db.createCollection("people") }
+    let report = fn(what: string, ms: float) { print(Str.padRight(what, 28, " ") + Format.fixed(ms, 1) + " ms") }
+    let end = fn() { print(Str.padRight("peak memory", 28, " ") + Format.fixed(Process.peakMemoryUsage() as float / 1048576.0, 1) + " MiB"); db.drop() }
+
+    if (args.size() > 1 && args[1] == "tx") {
+        let s = client.startSession()
+        report("2,000 transactions of 5", best(rounds, empty, fn() {
+            for (t in 0..2000) { s.withTransaction(fn() { for (i in 0..5) { c.insertOne(person(t * 5 + i), session: s) } }) }
+        }))
+        assert(c.countDocuments() == 10000 as long, "documents are missing")
+        s.close()
+        end()
+        return
+    }
+
+    report("20,000 insertOne", best(rounds, empty, fn() { for (i in 0..20000) { c.insertOne(person(i)) } }))
+    report("insertMany of 100,000", best(rounds, empty, fn() {
+        let docs = new Array<BsonDocument>(100000)
+        for (i in 0..100000) { docs.push(person(i)) }
+        c.insertMany(docs)
+    }))
+    report("find all 100,000", best(rounds, none, fn() {
+        let n = 0
+        let ages = 0 as long
+        for (d in c.find(batchSize: 1000)) { n += 1; ages += d.getInt("age") }
+        assert(n == 100000 && ages == 4449600 as long, "${n} ${ages}")
+    }))
+    report("20,000 findOne by _id", best(rounds, none, fn() {
+        for (i in 0..20000) { assert(c.findOne(bson("_id", i * 5)).getInt("age") == (i * 5 % 90) as long, "wrong") }
+    }))
+    end()
+}

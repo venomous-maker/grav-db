@@ -1,8 +1,11 @@
-# test and example binaries
+# test, example and bench binaries
 /tests/*
 !/tests/*.grav
 /examples/*
 !/examples/*.grav
+/bench/*
+!/bench/*.grav
+!/bench/*.py
 *.gen.c
 *.db
 *.db-wal
