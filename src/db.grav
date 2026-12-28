@@ -1,7 +1,10 @@
-// grav-db: databases for Grav (SQLite, MySQL/MariaDB and PostgreSQL).
+// grav-db: databases for Grav (SQLite, MySQL/MariaDB, PostgreSQL and MongoDB).
 // `import "grav-db"` (or the name you gave the dependency) brings in the shared
-// API (Connection, Statement, ResultSet, Row, DbError, Pool) and the drivers.
+// API of the SQL databases (Connection, Statement, ResultSet, Row, DbError, Pool)
+// and their drivers, and MongoDB's own (MongoClient, BsonDocument, ...).
 import "database.grav"
 import "sqlite.grav"
 import "mysql.grav"
 import "postgres.grav"
+import "bson.grav"
+import "mongo.grav"
