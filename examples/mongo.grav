@@ -1,0 +1,64 @@
+// A small shop in MongoDB: run with `grav run examples/mongo.grav` from this directory, with
+// a server on this machine (or another one: GRAV_DB_MONGO='mongodb://user:password@host/').
+// It uses the database gravdb_example, and drops it at the end.
+import "std"
+import "../src/db.grav"
+use db.*
+
+fn main() {
+    let client = MongoClient.open(env("GRAV_DB_MONGO") == "" ? "mongodb://localhost" : env("GRAV_DB_MONGO"))
+    print("MongoDB " + client.serverVersion())
+    let shop = client.database("gravdb_example")
+    shop.drop()
+
+    let users = shop.collection("users")
+    users.createIndex(bson("email", 1), unique: true)
+    let ada = users.insertOne(bson("email", "ada@example.com", "name", "Ada", "joined", DateTime.now()))
+    try {
+        users.insertOne(bson("email", "ada@example.com"))
+    } catch (e: MongoError) {
+        if (!e.isDuplicateKey()) { throw e }
+        print("ada@example.com is taken")
+    }
+
+    let orders = shop.collection("orders")
+    let many = new Array<BsonDocument>()
+    for (i in 1..=500) {
+        many.push(bson("user", ada, "n", i, "total", Decimal.parse("${i}.50"), "lines", bsonArray(bson("sku", "pen", "count", i % 7), bson("sku", "ink", "count", 1))))
+    }
+    print("${orders.insertMany(many).size()} orders")
+
+    print("the largest:")
+    for (o in orders.find(bson("user", ada), projection: bson("_id", 0, "n", 1, "total", 1), sort: bson("n", -1), limit: 3)) {
+        print("  #${o.getInt("n")}: ${o.getDecimal("total")}")
+    }
+
+    let r = orders.updateMany(bson("lines.count", 0), bson("$pull", bson("lines", bson("count", 0))))
+    print("${r.modified} orders had empty lines")
+
+    // Pens sold, counted by the server. (Any stage or operator goes: they are only documents.)
+    for (g in orders.aggregate([bson("$unwind", "$lines"), bson("$group", bson("_id", "$lines.sku", "sold", bson("$sum", "$lines.count"))), bson("$sort", bson("_id", 1))])) {
+        print("  " + g.getString("_id") + ": ${g.getInt("sold")}")
+    }
+
+    // Several kinds of write in one message, and taking the next order from a queue.
+    let b = orders.bulkWrite([MongoWrite.deleteMany(bson("n", bson("$gt", 400))), MongoWrite.updateMany(null, bson("$set", bson("state", "new")))])
+    print("${b.deleted} orders deleted, ${b.modified} new")
+    let next = orders.findOneAndUpdate(bson("state", "new"), bson("$set", bson("state", "packed")), sort: bson("n", 1), returnNew: true)
+    print("order #${next.getInt("n")} is ${next.getString("state")}")
+
+    // Both or neither: a transaction. (A server alone has none: it takes a replica set.)
+    let s = client.startSession()
+    try {
+        s.withTransaction(fn() {
+            orders.deleteOne(bson("_id", next["_id"]), session: s)
+            users.updateOne(bson("_id", ada), bson("$inc", bson("received", 1)), session: s)
+        })
+        print("order #${next.getInt("n")} was received")
+    } catch (e: MongoError) { print("no transactions here: " + e.message()) }
+    s.close()
+
+    print(users.findById(ada).toString())           // (Extended JSON)
+    shop.drop()
+    client.close()
+}
