@@ -10,8 +10,9 @@ of its own, for documents rather than rows: see [MongoDB](#mongodb).
 
 ## Install
 
-grav-db needs a Grav compiler with `Decimal`, microsecond `DateTime`s and
-reflection that creates objects (`ClassInfo.create`), from November 2026 on.
+grav-db needs a Grav compiler with `Decimal`, microsecond `DateTime`s,
+reflection that creates objects (`ClassInfo.create`), variadic methods and
+`Crypto.pbkdf2`: one newer than 1.24.0-beta.7.
 
 From GitHub:
 
@@ -54,7 +55,8 @@ SQLite needs the system's `libsqlite3`, MySQL a client library (`libmariadb`,
 as in Debian's `libmariadb3`, or `libmysqlclient`) and PostgreSQL `libpq`
 (`libpq5`). Each is loaded when the first connection is made;
 `Sqlite.available()`, `MySql.available()` and `Postgres.available()` say
-whether it could be. MongoDB needs no library: grav-db speaks its protocol itself.
+whether it could be. MongoDB needs no library: grav-db speaks its protocol itself. (Two of its extras
+do: [explicit encryption](#explicit-encryption) `libmongocrypt`, and [Kerberos](#kerberos) `libgssapi_krb5`.)
 
 ## The API
 
@@ -258,12 +260,13 @@ The options it knows are `authSource`, `authMechanism` and
 `maxPoolSize` (100), `waitQueueTimeoutMS`, `w`, `wtimeoutMS`, `journal`, `readPreference`,
 `readPreferenceTags`, `maxStalenessSeconds`, `readConcernLevel`, `replicaSet`,
 `directConnection`, `serverSelectionTimeoutMS` (30 s), `heartbeatFrequencyMS` (10 s),
-`localThresholdMS` (15), `retryWrites`, `retryReads` (both on), `srvServiceName`, `srvMaxHosts` and
+`localThresholdMS` (15), `loadBalanced` ([below](#load-balancers)), `retryWrites`, `retryReads` (both on), `srvServiceName`, `srvMaxHosts` and
 `appName`. `MongoClient.connect(options)` takes a `MongoOptions`
 instead; its `ignored` lists the options of a URI that did nothing.
 
 **Documents.** `bson("name", value, ...)` makes a `BsonDocument`, `bsonArray(...)` an array for
-one. A document keeps the order of its fields and is a value: putting it in another copies it.
+one; `BsonDocument.of(...)` and `Bson.array(...)` are the same as methods, and `doc.add("name", value, ...)`
+sets several fields of a document that is there. A document keeps the order of its fields and is a value: putting it in another copies it.
 It has `get(name)` or `doc[name]` (an `any`), `path("address.city")`, `getString`, `getInt` (a
 `long`), `getFloat`, `getBool`, `getBytes`, `getDateTime`, `getDecimal`, `getObjectId`,
 `getDocument`, `getArray`, `typeOf`, `has`, `isNull`, `set`, `remove`, `keys` and `toMap`, and
@@ -354,6 +357,7 @@ user has). `authMechanism` asks for another way:
 | `MONGODB-X509` | the subject of the [client certificate](#client-certificates); no user or password |
 | `MONGODB-AWS` | an AWS access key: the user is its id and the password its secret, and a temporary one's token goes in `authMechanismProperties=AWS_SESSION_TOKEN:...` |
 | `MONGODB-OIDC` | whoever the access token names that `MongoOptions.oidcToken` gives |
+| `GSSAPI` | a Kerberos principal: see [Kerberos](#kerberos) |
 | `PLAIN` | the user and password as they are (LDAP): use it over TLS only |
 
 Without a user, `MONGODB-AWS` takes `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
@@ -368,6 +372,31 @@ let client = MongoClient.connect(o)
 
 A token is used for all connections until the server refuses it, and then asked for again. Threads
 may call either function at the same time.
+
+### Kerberos
+
+```typescript
+// after `kinit ada@EXAMPLE.COM`; the @ of the principal is written %40
+MongoClient.open("mongodb://ada%40EXAMPLE.COM@db1.example.com/shop?authMechanism=GSSAPI")
+```
+
+The user is a principal, whose ticket is taken from the credential cache (`KRB5CCNAME` names another
+than the usual one); with a password in the URI, a ticket is asked for with that. When there is none,
+the `MongoError` says so in the library's words. MongoDB Enterprise and Atlas have this, the community
+server has not. `authMechanismProperties` are `NAME:value`, with commas between them:
+
+| Property | What |
+|---|---|
+| `SERVICE_NAME` | the server's service, `mongodb` unless given |
+| `SERVICE_HOST` | its host's name, when that is not the one connected to |
+| `SERVICE_REALM` | its realm, when Kerberos would not find it out |
+| `CANONICALIZE_HOST_NAME` | `none` (as it is), `forward` (the CNAME in DNS) or `forwardAndReverse` (the name of its address; `true` is the same) |
+
+Kerberos may look names up by itself too, as `dns_canonicalize_hostname` in `krb5.conf` says. It needs the
+system's `libgssapi_krb5` (`libgssapi-krb5-2` in Debian), loaded when the first such client is made; without
+it that is a `StateError`, and `MongoKerberos.available()` is false. Its servers are asked by the library itself, which a
+`Context` or `connectTimeoutMS` does not cut short. This was tested with the real library and tickets the
+tests make themselves, against a fake server: not with a real KDC or MongoDB Enterprise.
 
 ### Client certificates
 
@@ -470,10 +499,32 @@ idle client asks nothing.
 The members are reached by the names in the set's own configuration. Where those mean nothing (a
 tunnel, a container's port), `directConnection=true` stays with the one server that was named.
 
+### Load balancers
+
+```typescript
+let client = MongoClient.open("mongodb://lb.example.com/shop?loadBalanced=true")
+```
+
+says that the one host named is a TCP load balancer with several `mongos` behind it, each listening for it on its
+`loadBalancerPort`. (That port takes only connections that begin with a PROXY protocol header, which the balancer has to
+send.) It does not go with several hosts, `replicaSet`, `directConnection=true` or `srvMaxHosts`, and may also be in the
+TXT record of a [`mongodb+srv`](#mongodbsrv) name. A server that is not set up for it is refused (code 354).
+
+Any new connection may be to another `mongos`, so the client does not look for servers or watch them, and a cursor or a
+transaction keeps the connection that it began on:
+
+- A cursor gives it back when it has no more documents, is closed or is dropped. So does a change stream.
+- A transaction gives it back when it is aborted or its connection fails. After a commit the session has it still, as the commit
+  may be asked for again, until it is used for something else or closed: `close()` sessions when done.
+
+Those connections count towards `maxPoolSize`: with many cursors open, make it larger. When a thread has waited for
+`waitQueueTimeoutMS`, the error says how many are held by cursors and by transactions. When a connection fails, the others to
+the same `mongos` are closed too, and those to the others stay.
+
 ### mongodb+srv
 
 `mongodb+srv://user:password@cluster.example.com/shop` names a cluster: its servers are in the DNS SRV
-records of `_mongodb._tcp.cluster.example.com`, and `authSource` and `replicaSet` may be in its TXT record (the
+records of `_mongodb._tcp.cluster.example.com`, and `authSource`, `replicaSet` and `loadBalanced` may be in its TXT record (the
 URI's own go first). TLS is on unless the URI says `tls=false`. A server outside of the name's domain
 (`example.com` here) is refused, since whoever can forge DNS could send the client anywhere.
 `srvMaxHosts` uses only that many of them, chosen at random, and `srvServiceName` asks for another service.
@@ -510,6 +561,56 @@ finding and the changing, so it is the way to take a job from a queue or a numbe
 let job = jobs.findOneAndUpdate(bson("state", "new"), bson("$set", bson("state", "taken")), sort: bson("at", 1))
 ```
 
+### Explicit encryption
+
+Fields can be encrypted before they leave the program, so that the server, its administrators and its backups hold what
+they cannot read:
+
+```typescript
+let master = new File("/etc/shop/master.key").readBytes()              // 96 bytes: ClientEncryption.generateMasterKey()
+let crypt = new ClientEncryption(client, "encryption.__keyVault", master)
+let key = crypt.createDataKey(["people"])                              // once
+
+let ssn = crypt.encrypt("123-45-6789", ClientEncryption.DETERMINISTIC, keyAltName: "people")
+people.insertOne(bson("name", "Ada", "ssn", ssn))
+let ada = people.findOne(bson("ssn", ssn))
+print(crypt.decrypt(ada.get("ssn") as BsonBinary) as string)
+```
+
+Values are encrypted with *data keys*. Those are in the *key vault*, a collection, encrypted with the *master
+key*, which only the program has: keep it out of the database, and keep a copy, for without it everything
+encrypted is lost.
+
+| Call | Gives |
+|------|-------|
+| `createDataKey(names, material:, provider:)` | the new key's id, a UUID. Its names are its own: the key vault gets a unique index on them |
+| `encrypt(value, algorithm, keyId:)` or `(..., keyAltName:)` | a `BsonBinary` of subtype 6, for a document or a filter |
+| `decrypt(binary)` | the value, with its type |
+| `rewrapManyDataKey(filter, provider:)` | a `MongoBulkResult`: the data keys, encrypted anew with another master key |
+
+`DETERMINISTIC` gives the same bytes for the same value, so a field can be found by it (by equality only), and anyone
+can see which documents have the same. `RANDOM` gives others each time. Floats, decimals, bools, documents and
+arrays can only be `RANDOM`. A number of another BSON type is another value: `5` goes in as an int32 and is not
+found as `new BsonLong(5)`.
+
+To change the master key, give the new one a name, and use that from then on:
+
+```typescript
+let named = new HashMap<string, Bytes>()
+named.put("2027", fresh)
+let both = new ClientEncryption(client, "encryption.__keyVault", old, named)
+both.rewrapManyDataKey(provider: "local:2027")
+```
+
+A wrong master key, a value that was changed or a key that is not there is a `MongoCryptError` (a `DbError`). Threads may
+share a `ClientEncryption`. The format is that of MongoDB's own drivers, which can read these values with the same keys. It needs the system's `libmongocrypt` (`libmongocrypt0` in Debian), loaded when it is
+first used; without it, making a `ClientEncryption` is a `StateError`, and `ClientEncryption.available()` is false.
+
+There is no *automatic* encryption, where the driver encrypts by a schema and the program does nothing. For that
+it would have to hand every command to `libmongocrypt`, which has it analysed by `crypt_shared` (or a `mongocryptd`
+process), a library that comes with MongoDB Enterprise only, and send what comes back. Master keys in AWS, Azure, GCP or KMIP,
+and Queryable Encryption, are not there either.
+
 ### Deadlines and tracing
 
 `users.within(ctx)` (or a database's) is the collection with its operations bounded by a `Context`: they throw its
@@ -525,9 +626,10 @@ for a duplicate key that holds the key's value.
 
 ### What it does not do
 
-Kerberos sign-in (`GSSAPI`), AWS credentials from an ECS or EC2 machine's own service (give them through
-`awsCredentials`), snapshot sessions outside of transactions, client-side encryption, `loadBalanced`,
-`proxyHost` and `tlsAllowInvalidHostnames`: a URI that asks for one of these is refused.
+AWS credentials from an ECS or EC2 machine's own service (give them through `awsCredentials`), snapshot sessions
+outside of transactions, automatic client-side encryption and Queryable Encryption ([explicit encryption](#explicit-encryption)
+is there), master keys in a cloud's key service, and `proxyHost` and `tlsAllowInvalidHostnames`: a URI that asks for one of
+these two is refused.
 
 ## Speed and memory
 
@@ -620,7 +722,9 @@ The MongoDB tests start `mongod`s of their own (with `mongosh` for the ones that
 ports of 127.0.0.1 with their files in `/var/tmp/gravdbg`, and stop them at the end; without those
 programs only BSON, URIs and the tests with a fake server run. The tests of client certificates and of
 `mongodb+srv` also need `openssl`, and the latter `dnsmasq` as its name server. Signing in with
-`MONGODB-AWS`, `MONGODB-OIDC` and `PLAIN` is tested against a fake server only. The others cover values in and out, NULLs and blobs, errors, transactions and
+`MONGODB-AWS`, `MONGODB-OIDC`, `PLAIN` and `GSSAPI` is tested against a fake server only (`GSSAPI` with the real
+library, which needs `krb5.h` and `gssapi.h` to build that test's side of it). The load balancer is a small proxy in the
+tests, in front of two real `mongos`. The others cover values in and out, NULLs and blobs, errors, transactions and
 savepoints, the statement cache, streaming, a pool shared by threads, and rows
 into objects through reflection, and `executeMany`. The server tests make and
 drop their own `gdb_*` tables in the database the URL names. Without
