@@ -1,0 +1,2346 @@
+// MongoDB through grav-db. BSON, URIs and the fake servers need nothing; the rest runs
+// against mongod's of its own, found in the PATH: on free ports of 127.0.0.1, with their
+// files in /var/tmp/gravdbg/mongo-test-<pid>, stopped and removed at the end. Without mongod (or
+// mongosh, for the ones that sign in) those tests are skipped, saying so.
+import "std"
+import "std/net"
+import "../src/db.grav"
+use db.*
+
+%{
+#include <signal.h>
+#include <sys/wait.h>
+static int t_pids[32], t_pidn;
+static char t_dir[200];
+/* However the tests end, the servers they started do too, and their files go. */
+static void t_stop(void) {
+    for (int i = 0; i < t_pidn; i++) if (t_pids[i]) kill(t_pids[i], SIGTERM);
+    for (int i = 0; i < t_pidn; i++) if (t_pids[i]) waitpid(t_pids[i], 0, 0);
+    if (!t_dir[0]) return;
+    pid_t p = fork();
+    if (!p) { execlp("rm", "rm", "-rf", "--", t_dir, (char*)0); _exit(1); }
+    waitpid(p, 0, 0);
+}
+%}
+
+class Servers {
+    static dir: string = ""
+    static ports: HashMap<string, int> = new HashMap<string, int>()
+    static kids: Array<Child> = new Array<Child>()
+    static skipped: bool = false
+
+    static fn has(program: string) -> bool {
+        let r = new Command("sh").arg("-c").arg("command -v " + program).run()
+        if (!r.ok() && !Servers.skipped) { print("(no " + program + " here: skipping what needs it)"); Servers.skipped = true }
+        return r.ok()
+    }
+    static fn folder() -> string {
+        if (Servers.dir == "") {
+            let d = "/var/tmp/gravdbg/mongo-test-${Process.pid()}"
+            Dir.create(d)
+            Servers.dir = d
+            %{ snprintf(t_dir, sizeof t_dir, "%s", d); atexit(t_stop); %}
+        }
+        return Servers.dir
+    }
+    // Starts mongod `name` once; its port.
+    static fn start(name: string, args: Array<string>) -> int {
+        if (Servers.ports.containsKey(name)) { return Servers.ports.get(name) }
+        Dir.create(Servers.folder() + "/" + name)
+        Servers.ports.put(name, Net.freePort())
+        return Servers.run(name, args)
+    }
+    // Ends it at once, as a crash does; run() with the same arguments brings it back.
+    static fn crash(name: string) {
+        let kid = Servers.byName.get(name)
+        let pid = kid.pid()
+        %{ for (int i = 0; i < t_pidn; i++) if (t_pids[i] == pid) t_pids[i] = 0; %}
+        kid.signal(9)
+        kid.wait()
+    }
+    static byName: HashMap<string, Child> = new HashMap<string, Child>()
+    static fn run(name: string, args: Array<string>) -> int {
+        let d = Servers.folder() + "/" + name
+        let port = Servers.ports.get(name)
+        let router = Str.startsWith(name, "mongos")
+        // (names under localhost may mean ::1)
+        let c = new Command(router ? "mongos" : "mongod").args(["--port", "${port}", "--ipv6", "--bind_ip", "127.0.0.1,::1", "--unixSocketPrefix", d,
+            "--logpath", d + "/log", "--setParameter", "diagnosticDataCollectionEnabled=false"])
+        if (!router) { c.args(["--dbpath", d, "--wiredTigerCacheSizeGB", "0.5"]) }
+        c.args(args)
+        let kid = c.spawn()
+        Servers.kids.push(kid)
+        Servers.byName.put(name, kid)
+        let pid = kid.pid()
+        %{ t_pids[t_pidn++] = pid; %}
+        let until = Time.monotonicMs() + 60000
+        while (true) {
+            try { TcpStream.connect("127.0.0.1", port, 1000).close(); break }
+            catch (e: IOError) { if (Time.monotonicMs() > until || !kid.isRunning()) { throw new StateError("mongod did not start: " + new File(d + "/log").read()) } }
+            Thread.sleepMs(50)
+        }
+        return port
+    }
+}
+
+// The plain server, or null. One client for all the tests that need nothing special.
+class Shared { static client: MongoClient = null }
+fn uri(name: string, rest: string = "") -> string { return "mongodb://127.0.0.1:${Servers.ports.get(name)}/shop" + rest }
+fn server() -> MongoClient {
+    if (Shared.client == null) {
+        if (!Servers.has("mongod")) { return null }
+        Servers.start("plain", [])
+        Shared.client = MongoClient.open(uri("plain"))
+    }
+    return Shared.client
+}
+fn fresh(name: string) -> MongoCollection {
+    let c = server()
+    if (c == null) { return null }
+    let u = c.database("shop").collection(name)
+    u.drop()
+    return u
+}
+// A replica set of one, for what a server alone does not have.
+fn replica(name: string = "replica", more: Array<string> = new Array<string>()) -> bool {
+    if (!Servers.has("mongod")) { return false }
+    if (Servers.ports.containsKey(name)) { return true }
+    let set = name == "replica" ? "rs0" : name
+    let args: Array<string> = ["--replSet", set, "--setParameter", "enableTestCommands=1", "--setParameter", "shutdownTimeoutMillisForSignaledShutdown=100"]
+    for (x in more) { args.push(x) }
+    let port = Servers.start(name, args)
+    let c = MongoClient.open(uri(name, "?directConnection=true"))
+    c.database("admin").runCommand(bson("replSetInitiate", bson("_id", set, "members", bsonArray(bson("_id", 0, "host", "127.0.0.1:${port}")))))
+    let until = Time.monotonicMs() + 60000
+    while (!c.database("admin").runCommand(bson("hello", 1)).getBool("isWritablePrimary")) {
+        if (Time.monotonicMs() > until) { throw new StateError("the replica set has no primary") }
+        Thread.sleepMs(50)
+    }
+    c.close()
+    return true
+}
+// One that wants a sign-in, and speaks TLS too. Its users are made with mongosh.
+fn locked() -> bool {
+    if (!Servers.has("mongod") || !Servers.has("mongosh")) { return false }
+    if (Servers.ports.containsKey("auth")) { return true }
+    let d = Servers.folder()
+    let tls = TlsContext.selfSigned("localhost")
+    new File(d + "/server.pem").write(tls.certificatePem() + tls.privateKeyPem())
+    new File(d + "/ca.pem").write(tls.certificatePem())
+    let port = Servers.start("auth", ["--auth", "--tlsMode", "allowTLS", "--tlsCertificateKeyFile", d + "/server.pem",
+                                      "--tlsCAFile", d + "/ca.pem", "--tlsAllowConnectionsWithoutCertificates"])
+    let js = "db = db.getSiblingDB('admin'); db.createUser({user: 'root', pwd: 'r00t', roles: ['root']}); db.auth('root', 'r00t');" +
+             "db.createUser({user: 'old', pwd: 'sha one', roles: ['readWriteAnyDatabase'], mechanisms: ['SCRAM-SHA-1']});" +
+             "db.createUser({user: 'a,b=c@d', pwd: 'p:/?#[]@% \\u00aa\\u00ad\\u2168', roles: ['readWriteAnyDatabase'], mechanisms: ['SCRAM-SHA-256']});" +
+             "db.getSiblingDB('shop').createUser({user: 'local', pwd: 'x', roles: ['readWrite']})"
+    let r = new Command("mongosh").env("HOME", d).args(["--quiet", "--norc", "mongodb://127.0.0.1:${port}/admin", "--eval", js]).timeoutMs(60000).run()
+    if (!r.ok()) { throw new StateError("mongosh: " + r.stdout + r.stderr) }
+    return true
+}
+
+fn refused(f: fn()) -> string { try { f() } catch (e: Exception) { return e.message() } return "" }
+fn mongoError(f: fn()) -> MongoError { try { f() } catch (e: MongoError) { return e } return null }
+
+// ── BSON ─────────────────────────────────────────────────────────────────────
+
+fn everything() -> BsonDocument {
+    return bson("double", 1.5, "string", "héllo \"q\" 日本 🎉", "doc", bson("a", 1, "b", bson("c", null)), "array", bsonArray(1, "two", bsonArray(3.0)),
+                "bin", Bytes.fromHex("00ff10"), "bin5", new BsonBinary(Bytes.fromHex("0102"), 5), "bin2", new BsonBinary(Bytes.fromHex("a1b2c3"), 2),
+                "uuid", BsonBinary.uuid("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), "empty", new Bytes(),
+                "id", ObjectId.parse("57e193d7a9cc81b4027498b5"), "yes", true, "no", false,
+                "date", DateTime.fromUnix(1356351330, 501000), "old", DateTime.fromUnix(-284643870, 501000), "null", null,
+                "re", new BsonRegex("^a/b", "xi"), "code", new BsonCode("f()"), "scoped", new BsonCode("g()", bson("x", 1)),
+                "int", -7, "long", 5000000000, "small", new BsonLong(3), "ts", new BsonTimestamp(123456789, 42),
+                "dec", Decimal128.parse("-1.50E+300"), "min", new BsonMinKey(), "max", new BsonMaxKey())
+}
+
+test "BSON is byte for byte what bsonspec.org says" {
+    assertEq(Bson.encode(bson("hello", "world")).toHex(), "160000000268656c6c6f0006000000776f726c640000")
+    assertEq(Bson.encode(bson("BSON", bsonArray("awesome", 5.05, 1986))).toHex(),
+             "310000000442534f4e002600000002300008000000617765736f6d65000131003333333333331440103200c20700000000")
+    assertEq(Bson.encode(new BsonDocument()).toHex(), "0500000000")
+    let cases = [
+        ["10000000016400000000000000f03f00", "{\"d\":{\"$numberDouble\":\"1.0\"}}"],
+        ["0f00000005780000000000020000", ""],
+        ["1D000000057800100000000473FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"04\"}}}"],
+        ["13000000057800060000000202000000ffff00", "{\"x\":{\"$binary\":{\"base64\":\"//8=\",\"subType\":\"02\"}}}"],
+        ["1400000007610056E1FC72E0C917E9C471416100", "{\"a\":{\"$oid\":\"56e1fc72e0c917e9c4714161\"}}"],
+        ["10000000096100c5d8d6cc3b01000000", "{\"a\":{\"$date\":{\"$numberLong\":\"1356351330501\"}}}"],
+        ["10000000096100c33ce7b9bdffffff00", "{\"a\":{\"$date\":{\"$numberLong\":\"-284643869501\"}}}"],
+        ["0F0000000B610061626300696D0000", "{\"a\":{\"$regularExpression\":{\"pattern\":\"abc\",\"options\":\"im\"}}}"],
+        ["100000001161002A00000015CD5B0700", "{\"a\":{\"$timestamp\":{\"t\":123456789,\"i\":42}}}"],
+        ["180000001364000100000000000000000000000000403000", "{\"d\":{\"$numberDecimal\":\"1\"}}"],
+        ["180000001364000000000000000000000000000000007C00", "{\"d\":{\"$numberDecimal\":\"NaN\"}}"],
+        ["18000000136400F2AF967ED05C82DE3297FF6FDE3CFC2F00", "{\"d\":{\"$numberDecimal\":\"0.1234567890123456789012345678901234\"}}"],
+        ["160000000F61000E00000001000000000500000000" + "00", "{\"a\":{\"$code\":\"\",\"$scope\":{}}}"],
+        ["08000000FF610000", "{\"a\":{\"$minKey\":1}}"], ["080000007F610000", "{\"a\":{\"$maxKey\":1}}"],
+        ["0C0000001069000000008000", "{\"i\":{\"$numberInt\":\"-2147483648\"}}"],
+        ["10000000126100FFFFFFFFFFFFFF7F00", "{\"a\":{\"$numberLong\":\"9223372036854775807\"}}"]]
+    for (c in cases) {
+        if (c[1] == "") { continue }
+        let bytes = Bytes.fromHex(c[0])
+        let d = Bson.decode(bytes)
+        assertEq(d.toText(true), c[1])
+        assertEq(Bson.parse(c[1]).toBytes().toHex(), Str.lower(c[0]), c[1])
+        // Taken apart and built again it is the same too.
+        let again = new BsonDocument()
+        for ((k, v) in d) { again.set(k, d.typeOf(k) == BsonType.Int64 ? new BsonLong(v as long) : v) }
+        assertEq(again.toBytes().toHex(), Str.lower(c[0]), c[1])
+    }
+}
+
+test "every type goes round through bytes and through Extended JSON" {
+    let d = everything()
+    assert(Bson.decode(d.toBytes()) == d)
+    assert(Bson.parse(d.toText(true)) == d, d.toText(true))
+    assert(Bson.from(d.toJson(true)) == d)
+    assertEq(d.toText(), "{\"double\":1.5,\"string\":\"héllo \\\"q\\\" 日本 🎉\",\"doc\":{\"a\":1,\"b\":{\"c\":null}},\"array\":[1,\"two\",[3.0]]," +
+        "\"bin\":{\"$binary\":{\"base64\":\"AP8Q\",\"subType\":\"00\"}},\"bin5\":{\"$binary\":{\"base64\":\"AQI=\",\"subType\":\"05\"}}," +
+        "\"bin2\":{\"$binary\":{\"base64\":\"obLD\",\"subType\":\"02\"}}," +
+        "\"uuid\":{\"$binary\":{\"base64\":\"a6e4EJ2tEdGAtADAT9QwyA==\",\"subType\":\"04\"}},\"empty\":{\"$binary\":{\"base64\":\"\",\"subType\":\"00\"}}," +
+        "\"id\":{\"$oid\":\"57e193d7a9cc81b4027498b5\"},\"yes\":true,\"no\":false,\"date\":{\"$date\":\"2012-12-24T12:15:30.501Z\"}," +
+        "\"old\":{\"$date\":{\"$numberLong\":\"-284643869499\"}},\"null\":null,\"re\":{\"$regularExpression\":{\"pattern\":\"^a/b\",\"options\":\"ix\"}}," +
+        "\"code\":{\"$code\":\"f()\"},\"scoped\":{\"$code\":\"g()\",\"$scope\":{\"x\":1}},\"int\":-7,\"long\":5000000000,\"small\":3," +
+        "\"ts\":{\"$timestamp\":{\"t\":123456789,\"i\":42}},\"dec\":{\"$numberDecimal\":\"-1.50E+300\"},\"min\":{\"$minKey\":1},\"max\":{\"$maxKey\":1}}")
+    // The relaxed text parses too, to the same but for int64s that fit an int32.
+    let r = Bson.parse(d.toText())
+    assert(r.typeOf("small") == BsonType.Int32 && r.typeOf("double") == BsonType.Double)
+    assertEq(r.toText(), d.toText())
+    assert(r.getArray("array")[2] is Array<any>)
+    let types = [BsonType.Double, BsonType.String, BsonType.Document, BsonType.Array, BsonType.Binary, BsonType.Binary, BsonType.Binary, BsonType.Binary,
+                 BsonType.Binary, BsonType.ObjectId, BsonType.Bool, BsonType.Bool, BsonType.DateTime, BsonType.DateTime, BsonType.Null, BsonType.Regex, BsonType.Code,
+                 BsonType.CodeWithScope, BsonType.Int32, BsonType.Int64, BsonType.Int64, BsonType.Timestamp, BsonType.Decimal128, BsonType.MinKey, BsonType.MaxKey]
+    for (i, k in d.keys()) { assert(d.typeOf(k) == types[i], k) }
+    for (x in [0.1, 1e300, -0.0, 5e-324, 1.0 / 0.0, 123456789.125]) { assert(Bson.parse(bson("x", x).toText(true)) == bson("x", x), "${x}") }
+}
+
+test "a document keeps its order, and is a value" {
+    let d = bson("z", 1, "a", 2, "m", 3)
+    d.set("a", "longer than it was").set("b", 4)
+    assertEq(d.toString(), "{\"z\":1,\"a\":\"longer than it was\",\"m\":3,\"b\":4}")
+    d["z"] = null
+    assert(d.remove("m") && !d.remove("m"))
+    assertEq(Str.join(d.keys(), ","), "z,a,b")
+    assertEq(d.size(), 3)
+    assert(d.has("z") && d.isNull("z") && d.isNull("nope") && !d.has("nope"))
+    assert(d.typeOf("nope") == BsonType.Missing)
+    let inner = bson("x", 1)
+    d.set("in", inner)
+    inner.set("x", 2)
+    d.getDocument("in").set("x", 3)
+    assertEq(d.path("in.x") as long, 1 as long)
+    let c = d.copy()
+    c.set("z", 9)
+    assert(d.isNull("z") && c != d)
+    d.set("self", d)
+    assertEq(d.getDocument("self").size(), 4)
+    c.setAll(c)
+    c.clear()
+    assert(c.isEmpty() && c == new BsonDocument())
+    assertEq(bson("l", bsonArray(bson("p", 5), 6)).path("l.0.p") as long, 5 as long)
+    assert(bson("a", 1).path("a.b.c") == null)
+    assertEq(refused(fn() { for ((k, v) in d) { d.set(k + "x", v) } }), "the document changed while its fields were being walked")
+    // Many fields, set again and removed: the index follows.
+    let big = new BsonDocument()
+    for (i in 0..2000) { big.set("k${i}", i) }
+    for (i in 0..2000) { big.set("k${i}", i % 3 == 0 ? "text ${i}" as any : (i * 2) as any) }
+    for (i in 0..1000) { assert(big.remove("k${i * 2}")) }
+    for (i in 2000..2100) { big.set("k${i}", i) }
+    assertEq(big.size(), 1100)
+    assertEq("${big["k1"]} ${big["k3"]} ${big["k2099"]} ${big["k2"]}", "2 text 3 2099 null")
+    assert(Bson.decode(big.toBytes()) == big)
+}
+
+test "Grav's own values go in" {
+    let m = new HashMap<string, int>()
+    m.put("one", 1)
+    let d = bson("ints", [1, 2, 3], "strings", ["a", "b"], "map", m, "json", Json.parse("{\"a\": [1, {\"$oid\": \"57e193d7a9cc81b4027498b5\"}]}"),
+                 "decimal", Decimal.parse("19.90"), "none", new Array<any>())
+    assertEq(d.toText(), "{\"ints\":[1,2,3],\"strings\":[\"a\",\"b\"],\"map\":{\"one\":1},\"json\":{\"a\":[1,{\"$oid\":\"57e193d7a9cc81b4027498b5\"}]}," +
+                         "\"decimal\":{\"$numberDecimal\":\"19.90\"},\"none\":[]}")
+    assertEq(d.getDecimal("decimal").toString(), "19.90")
+    assertEq(d.toMap().size(), 6)
+    assertEq(Bson.from(m).toString(), "{\"one\":1}")
+    assertEq(Bson.toJson(new BsonLong(5), true).toJson(), "{\"$numberLong\":\"5\"}")
+    assert(Str.contains(refused(fn() { bson("a", new StringBuilder()) }), "is not a BSON value"))
+    assertEq(refused(fn() { bson("a") }), "bson() takes names and values in turn, not 1 arguments")
+    let g = bson("i", 5, "f", 2.75, "s", " 12 ", "b", true, "x", "word", "d", Decimal128.parse("7"))
+    assertEq("${g.getInt("i")} ${g.getInt("f")} ${g.getInt("s")} ${g.getInt("b")} ${g.getInt("d")} ${g.getInt("none")}", "5 2 12 1 7 0")
+    assertEq("${g.getFloat("i")} ${g.getFloat("f")} ${g.getString("f")} ${g.getBool("i")}", "5 2.75 2.75 true")
+    assertEq(refused(fn() { g.getInt("x") }), "field 'x' is not a number: it holds String")
+    assertEq(refused(fn() { g.getDocument("i") }), "field 'i' is not a document: it holds Int32")
+    assertEq(refused(fn() { g.getArray("i") }), "field 'i' is not an array: it holds Int32")
+}
+
+test "ObjectIds" {
+    let id = ObjectId.parse("57E193D7a9cc81b4027498b5")
+    assertEq(id.toString(), "57e193d7a9cc81b4027498b5")
+    assertEq(id.timestamp().unix(), 1474401239 as long)
+    assert(ObjectId.fromBytes(id.toBytes()) == id)
+    for (bad in ["", "57e193d7a9cc81b4027498b", "57e193d7a9cc81b4027498b5a", "57e193d7a9cc81b4027498bg"]) {
+        assert(!ObjectId.isValid(bad) && ObjectId.tryParse(bad) == null)
+        assert(refused(fn() { ObjectId.parse(bad) }) != "", bad)
+    }
+    assert(refused(fn() { ObjectId.fromBytes(new Bytes()) }) != "")
+    let seen = new HashSet<string>()
+    let last = new ObjectId()
+    for (_i in 0..5000) {
+        let next = new ObjectId()
+        seen.add(next.toHex())
+        last = next
+    }
+    assertEq(seen.size(), 5000)
+    assert(Math.abs(last.timestamp().unix() - DateTime.now().unix()) < 5)
+    assert(id < last && last.compareTo(id) == 1 && id.compareTo(id) == 0)
+}
+
+test "Decimal128 texts" {
+    for (t in ["0", "-0", "0.00", "1", "-1.50", "1E+3", "1.000000000000000000000000000000000E+6144", "9.999999999999999999999999999999999E+6144",
+               "1E-6176", "0.000001234", "1.234E-7", "NaN", "Infinity", "-Infinity", "1234567890123456789012345678901234", "0E+3", "0E-10"]) {
+        assertEq(Decimal128.parse(t).toString(), t)
+    }
+    for ((a, b) in [("inf", "Infinity"), ("+5", "5"), (".5", "0.5"), ("5.", "5"), ("1e6144", "1.000000000000000000000000000000000E+6144"),
+                    ("10E-6177", "1E-6176"), ("000012", "12"), ("0E9999", "0E+6111")]) { assertEq(Decimal128.parse(a).toString(), b) }
+    for (bad in ["", ".", "e5", "1e", "abc", "1.2.3", " 1", "1 ", "12345678901234567890123456789012345", "1E+6145", "1E-6177", "0x10"]) {
+        assert(refused(fn() { Decimal128.parse(bad) }) != "", bad)
+    }
+    assert(Decimal128.parse("NaN").isNaN() && Str.contains(refused(fn() { Decimal128.parse("NaN").toDecimal() }), "cannot hold NaN"))
+    assertEq(Decimal128.parse("2.5").toFloat(), 2.5)
+}
+
+// The good document around `field` (hex), or as it is.
+fn wrap(field: string) -> Bytes {
+    let f = Bytes.fromHex(field)
+    return new Bytes().appendUintLE((f.size() + 5) as long, 4).append(f).appendByte(0)
+}
+test "bad BSON is refused" {
+    let cases = [("0261000300000061620000", ""), ("02610003000000610000", "a NUL inside a string"), ("026100ffffffff00", "a string with a bad length"),
+                 ("0261000000000000", "a string with a bad length"), ("0261000200000061", "a string with a bad length"), ("026100020000006162", "a string without its ending NUL"),
+                 ("02610003000000c3280000", "text that is not UTF-8"), ("02610004000000eda08000", "text that is not UTF-8"), ("02610003000000c08000", "text that is not UTF-8"),
+                 ("02ff0001000000" + "00", "text that is not UTF-8"), ("086100" + "02", "a bool that is neither 0 nor 1"), ("0861", "a field name without its ending NUL"),
+                 ("146100", "a field of an unknown type"), ("8061000000", "a field of an unknown type"), ("056100ffffff7f0000", "a binary with a bad length"),
+                 ("056100ffffffff0000", "a binary with a bad length"), ("056100050000000205000000aa", "a binary with a bad length"), ("0361000400000000", "a document with a bad length"),
+                 ("0361000500000001", "a document without its ending NUL"), ("036100ffffff7f00", "a document with a bad length"), ("0361000600000000" + "00", "a document that ends before"),
+                 ("07610001020304", "a value that ends too soon"), ("0b6100616200", "a regex without"), ("0f61000f0000000100000000050000000000", "a bad length"), ("016100", "a value that ends too soon")]
+    for ((hex, why) in cases) {
+        if (why == "") { continue }
+        let m = refused(fn() { Bson.decode(wrap(hex)) })
+        assert(Str.startsWith(m, "BSON: ") && Str.contains(m, why), hex + ": " + m)
+    }
+    for (hex in ["", "05000000", "0500000001", "0400000000", "050000000000", "ffffffff00", "ffffff7f00", "00000000"]) {
+        assert(Str.startsWith(refused(fn() { Bson.decode(Bytes.fromHex(hex)) }), "BSON: "), hex)
+    }
+    // Nesting: 200 deep is good, 201 is not, going in or coming out; a million is no crash.
+    let d = new BsonDocument()
+    for (_i in 0..199) { d = bson("a", d) }
+    assert(Bson.decode(d.toBytes()) == d)
+    assert(Bson.parse(d.toText(true)) == d)
+    assert(Str.contains(refused(fn() { bson("a", d) }), "nested more than 200 deep"))
+    let b = new Bytes()
+    let deep = 1000000
+    for (i in 0..deep) { b.appendUintLE((deep - i) * 8 + 5 - (i == deep ? 3 : 0), 4).appendByte(3).appendString("a").appendByte(0) }
+    b.appendUintLE(5, 4).appendByte(0)
+    for (_i in 0..deep) { b.appendByte(0) }
+    assert(Str.contains(refused(fn() { Bson.decode(b) }), "nesting deeper than 200"))
+    for (bad in ["[1]", "{\"a\":{\"$oid\":\"xyz\"}}", "{\"a\":{\"$oid\":\"57e193d7a9cc81b4027498b5\",\"b\":1}}", "{\"a\":{\"$numberInt\":\"99999999999\"}}", "{\"a\":{\"$numberLong\":\"1.5\"}}",
+                 "{\"a\":{\"$numberDouble\":\"abc\"}}", "{\"a\":{\"$numberDecimal\":\"1..2\"}}", "{\"a\":{\"$binary\":{\"base64\":\"!!\",\"subType\":\"00\"}}}",
+                 "{\"a\":{\"$binary\":{\"base64\":\"\",\"subType\":\"zz\"}}}", "{\"a\":{\"$date\":\"yesterday\"}}", "{\"a\":{\"$date\":{}}}", "{\"a\":{\"$timestamp\":{\"t\":-1,\"i\":0}}}",
+                 "{\"a\":{\"$regularExpression\":{\"pattern\":\"a\"}}}", "{\"a\":{\"$code\":5}}", "{\"a\":{\"$uuid\":\"1234\"}}", "{", ""]) {
+        assert(refused(fn() { Bson.parse(bad) }) != "", bad)
+    }
+    // (but operators of a query are fields like any other)
+    assertEq(Bson.parse("{\"a\":{\"$gt\":5,\"$lt\":7}}").toString(), "{\"a\":{\"$gt\":5,\"$lt\":7}}")
+}
+
+// Reads all there is in a document, every way there is.
+fn walk(d: BsonDocument) {
+    for ((k, v) in d) { if (v is BsonDocument) { walk(v as BsonDocument) } d.typeOf(k) }
+    let t = d.toText(true)
+    assert(t.length > 1)
+    let c = d.copy()
+    for (k in d.keys()) { c.set(k, d.get(k)) }
+    c.set("one more", 1)
+    Bson.decode(c.toBytes())
+}
+test "fuzzed BSON is read right or refused, never worse" {
+    let good = everything().toBytes()
+    let n = good.size()
+    for (len in 0..n) { assert(refused(fn() { Bson.decode(good.slice(0, len)) }) != "", "cut at ${len}") }
+    let taken = 0
+    let tried = 0
+    let look = fn(b: Bytes) {
+        tried += 1
+        let d: BsonDocument = null
+        try { d = Bson.decode(b) } catch (e: ValueError) { assert(Str.startsWith(e.message(), "BSON: "), e.message()); return }
+        taken += 1
+        assert(d.toBytes() == b)
+        walk(d)
+    }
+    // Every byte changed to the values that hurt most, then many at random.
+    for (i in 0..n) {
+        for (v in [0, 1, 2, 3, 4, 5, 15, 127, 128, 255]) {
+            let b = good.copy()
+            b[i] = v as byte
+            look(b)
+        }
+    }
+    let rnd = new Rng(20240601)
+    for (_i in 0..15000) {
+        let b = good.copy()
+        for (_j in 0..rnd.nextInt(1, 4)) {
+            let at = rnd.nextInt(0, n - 1)
+            b[at] = (rnd.nextInt(0, 2) == 0 ? rnd.nextInt(0, 255) : b[at] ^ (1 << rnd.nextInt(0, 7))) as byte
+        }
+        look(b)
+    }
+    for (_i in 0..5000) {                          // nonsense of a right length
+        let len = rnd.nextInt(5, 59)
+        let b = new Bytes().appendUintLE(len, 4)
+        for (_j in 5..len) { b.appendByte((rnd.nextBool() ? rnd.nextInt(0, 19) : rnd.nextInt(0, 255)) as byte) }
+        look(b.appendByte(0))
+    }
+    assert(taken > 1000 && taken < tried, "${taken} of ${tried}")
+}
+
+// ── URIs ─────────────────────────────────────────────────────────────────────
+
+test "URIs are read as the specification says" {
+    let o = MongoOptions.parse("mongodb://us%40er:p%3Aa%2Fss@Db1.example.com:27018,[::1]:5,[fe80::1],10.0.0.1/my_shop" +
+        "?authSource=admin&TLS=true&w=majority&wtimeoutMS=500&journal=true&readPreference=secondaryPreferred&readPreferenceTags=dc:ny,rack:1" +
+        "&maxPoolSize=7&connectTimeoutMS=1500&socketTimeoutMS=2500&appName=caf%C3%A9&replicaSet=rs&readConcernLevel=majority&maxStalenessSeconds=120&retryWrites=true&zlib=1&waitQueueTimeoutMS=9")
+    assertEq("${o.user} ${o.password} ${o.database} ${o.authSource} ${o.tls}", "us@er p:a/ss my_shop admin true")
+    assertEq(Str.join(o.hosts.mapTo(fn(h: MongoHost) => h.toString()), " "), "db1.example.com:27018 [::1]:5 [fe80::1]:27017 10.0.0.1:27017")
+    assertEq(o.writeConcern.toDocument().toString(), "{\"w\":\"majority\",\"j\":true,\"wtimeout\":500}")
+    assertEq(o.readPreference.toDocument().toString(), "{\"mode\":\"secondaryPreferred\",\"tags\":[{\"dc\":\"ny\",\"rack\":\"1\"}],\"maxStalenessSeconds\":120}")
+    assertEq("${o.maxPoolSize} ${o.connectTimeoutMs} ${o.socketTimeoutMs} ${o.waitQueueTimeoutMs} ${o.appName} ${o.replicaSet} ${o.readConcern}", "7 1500 2500 9 café rs majority")
+    assertEq("${Str.join(o.ignored, ",")} ${o.retryWrites}", "zlib true")
+    let p = MongoOptions.parse("mongodb://localhost")
+    assertEq("${p.hosts[0]} '${p.user}' '${p.database}' ${p.tls} ${p.writeConcern.toDocument() == null}", "localhost:27017 '' '' false true")
+    assertEq(MongoOptions.parse("mongodb://localhost/?w=2").writeConcern.toDocument().toString(), "{\"w\":2}")
+    assertEq(MongoOptions.parse("mongodb://%2Ftmp%2Fmongodb-27017.sock/x").hosts[0].toString(), "/tmp/mongodb-27017.sock")
+    for (bad in ["", "http://x", "mongodb://", "mongodb://a,,b", "mongodb://h:0", "mongodb://h:65536", "mongodb://h:x", "mongodb://h:", "mongodb://[::1", "mongodb://[::1]x",
+                 "mongodb://u:p@ss@h", "mongodb://u:p:q@h", "mongodb://:p@h", "mongodb://u:%zz@h", "mongodb://u:%@h", "mongodb://u:%00@h", "mongodb+srv://h:1", "mongodb://h/a%20b", "mongodb://h/a.b",
+                 "mongodb://h/?tls=maybe", "mongodb://h/?w", "mongodb://h/?w=", "mongodb://h/?maxPoolSize=-1", "mongodb://h/?maxPoolSize=99999999999", "mongodb://h/?w=0&journal=true",
+                 "mongodb://h/?readPreference=any", "mongodb://h/?readPreference=primary&readPreferenceTags=a:b", "mongodb://h/?readPreferenceTags=ab&readPreference=nearest",
+                 "mongodb://a,b/?directConnection=true", "mongodb://h/?loadBalanced=true", "mongodb://h/?tlsAllowInvalidHostnames=true",
+                 "mongodb://h/?authMechanism=PLAIN", "mongodb://h/?authMechanism=GSSAPI", "mongodb://h/?authMechanism=SCRAM-SHA-1", "mongodb://h/?authMechanism=MONGODB-X509",
+                 "mongodb://h/?authMechanism=MONGODB-X509&tls=true", "mongodb://u:p@h/?authMechanism=MONGODB-X509&tls=true&tlsCertificateKeyFile=x",
+                 "mongodb://h/?authMechanism=MONGODB-X509&tls=true&tlsCertificateKeyFile=x&authSource=admin", "mongodb://u@h/?authMechanism=MONGODB-AWS",
+                 "mongodb://h/?authMechanismProperties=SERVICE_NAME:x", "mongodb://h/?authMechanismProperties=x", "mongodb://h/?compressors=zlib&zlibCompressionLevel=10", "mongodb://h/?zlibCompressionLevel=-2"]) {
+        assert(refused(fn() { MongoOptions.parse(bad) }) != "", bad)
+    }
+    let q = MongoOptions.parse("mongodb://id:secret@h/shop?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:to%3Aken&compressors=snappy,lzma,zstd,snappy&zlibCompressionLevel=-1")
+    assertEq("${q.awsSessionToken} ${q.__authSource()} ${Str.join(q.compressors, ",")} ${Str.join(q.ignored, ",")} ${q.zlibLevel}", "to:ken $external snappy,zstd compressors=lzma -1")
+    assertEq(MongoOptions.parse("mongodb://u:p@h/?authMechanism=PLAIN").__authSource() + " " + MongoOptions.parse("mongodb://u:p@h/ldap?authMechanism=PLAIN").__authSource(), "$external ldap")
+    assertEq(refused(fn() { MongoClient.open("mongodb://h/?authMechanism=MONGODB-OIDC") }), "authMechanism MONGODB-OIDC needs MongoOptions.oidcToken: a function that gives a token")
+    for (leak in ["mongodb://u:hunter2/x@h", "mongodb://u:hunter2:x@h", "mongodb://u:hunter2%zz@h", "mongodb://u:hunter2?x@h"]) {
+        assert(!Str.contains(refused(fn() { MongoOptions.parse(leak) }), "hunter2"), leak)
+    }
+}
+
+test "SCRAM's key derivation and password preparation" {
+    let salt = Bytes.fromString("salt")
+    assertEq(MongoScram.derive("sha1", "password", salt, 1).toHex(), "0c60c80f961f0e71f3a9b524af6012062fe037a6")
+    assertEq(MongoScram.derive("sha1", "password", salt, 4096).toHex(), "4b007901b765489abead49d926f721d065a429c1")
+    assertEq(MongoScram.derive("sha256", "pencil", Base64.decodeBytes("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096).toHex(), "c4a49510323ab4f952cac1fa99441939e78ea74d6be81ddf7096e87513dc615d")
+    assertEq(MongoScram.prepare("I\u{ad}X"), "IX")                       // (RFC 4013's examples)
+    assertEq(MongoScram.prepare("\u{aa}"), "a")
+    assertEq(MongoScram.prepare("\u{2168}"), "IX")
+    assertEq(MongoScram.prepare("a\u{a0}b"), "a b")
+    assert(refused(fn() { MongoScram.prepare("a\u{7}") }) != "")
+}
+
+// ── the API, on a server ─────────────────────────────────────────────────────
+
+test "documents in and out, every type and unicode" {
+    let c = fresh("types")
+    if (c == null) { return }
+    let d = everything()
+    let id = c.insertOne(d)
+    assert(id is ObjectId && !d.has("_id"))
+    let back = c.findById(id)
+    assert(back.getObjectId("_id") == id as ObjectId)
+    assertEq(back.keys()[0], "_id")
+    back.remove("_id")
+    assert(back == d, back.toText(true))
+    assertEq(c.insertOne(bson("n", 1, "_id", "mine")) as string, "mine")
+    assertEq(c.findById("mine").toString(), "{\"_id\":\"mine\",\"n\":1}")
+    assert(c.findById("not there") == null)
+    c.insertOne(bson("_id", "ключ 🔑", "名前", "日本語", "e\u{301}", "\u{1f468}\u{200d}\u{1f469}"))
+    let u = c.findOne(bson("名前", "日本語"))
+    assertEq(u.getString("_id") + u.getString("e\u{301}"), "ключ 🔑\u{1f468}\u{200d}\u{1f469}")
+    let bin = new Bytes()
+    for (i in 0..100000) { bin.appendByte((i * 31 % 256) as byte) }
+    c.insertOne(bson("_id", "bin", "b", bin))
+    assert(c.findById("bin").getBytes("b") == bin)
+    assertEq(c.findOne(bson("_id", new BsonRegex("^MI", "i"))).getInt("n"), 1 as long)
+}
+
+test "insertMany, its limits and its errors" {
+    let c = fresh("many")
+    if (c == null) { return }
+    assertEq(c.insertMany(new Array<BsonDocument>()).size(), 0)
+    // More than one command's worth (100,000), with failures in the second.
+    let docs = new Array<BsonDocument>()
+    for (i in 0..100010) { docs.push(bson("_id", i, "n", i % 10)) }
+    docs[100003].set("_id", 5)
+    docs[100005].set("_id", 6)
+    let e = mongoError(fn() { c.insertMany(docs, ordered: false) })
+    assertEq("${e.code} ${e.codeName} ${e.isDuplicateKey()} ${e.inserted} ${e.isNetwork()}", "11000 DuplicateKey true 100008 false")
+    assertEq(Str.join(e.writeErrors.mapTo(fn(w: MongoWriteError) => "${w.index}:${w.code}"), " "), "100003:11000 100005:11000")
+    assertEq(e.writeErrors[1].details.path("keyValue._id") as long, 6 as long)
+    assertEq(c.countDocuments(), 100008 as long)
+    assertEq(c.estimatedCount(), 100008 as long)
+    // Ordered, the first ends it.
+    c.deleteMany(null)
+    e = mongoError(fn() { c.insertMany([bson("_id", 1), bson("_id", 1), bson("_id", 2)]) })
+    assertEq("${e.inserted} ${e.writeErrors.size()} ${e.writeErrors[0].index}", "1 1 1")
+    assertEq(e.kind(), "MongoError")
+    assert(Str.contains(e.message(), "E11000"))
+    // As a DbError, for code that knows only that.
+    let caught = false
+    try { c.insertOne(bson("_id", 1)) } catch (x: DbError) { caught = x.code == 11000 && x.sql == "insert" }
+    assert(caught)
+}
+
+fn pattern(n: int) -> Bytes {
+    let b = new Bytes(n)
+    b.appendString("0123456789abcdef é")
+    while (b.size() * 2 <= n) { b.append(b.copy()) }
+    b.append(b.slice(0, n - b.size()))
+    return b
+}
+test "documents at the size limits" {
+    let c = fresh("large")
+    if (c == null) { return }
+    // 16 MiB to the byte goes in, one byte more does not; more than a message holds goes in several.
+    let most = 16777216
+    let empty = bson("_id", 1, "b", new Bytes()).byteSize()
+    let b = pattern(most - empty)
+    let d = bson("_id", 1, "b", b)
+    assertEq(d.byteSize(), most)
+    c.insertOne(d)
+    assert(c.findById(1) == d)
+    d.set("b", b.appendByte(1))
+    let e = mongoError(fn() { c.insertOne(d) })
+    assertEq("${e.code} ${e.codeName}", "10334 BSONObjectTooLarge")
+    // (an _id the driver adds counts)
+    let near = pattern(most - bson("b", new Bytes()).byteSize() - 16)
+    assertEq(mongoError(fn() { c.insertOne(bson("b", near)) }).code, 10334)
+    b = pattern(14000000)
+    let five = new Array<BsonDocument>()
+    for (i in 10..15) { five.push(bson("_id", i, "b", b)) }
+    assertEq(c.insertMany(five).size(), 5)
+    let n = 0
+    for (x in c.find(bson("_id", bson("$gte", 10)), sort: bson("_id", 1))) { assertEq(x.getInt("_id"), (10 + n) as long); assert(x.getBytes("b") == b); n += 1 }
+    assertEq(n, 5)
+    c.drop()
+}
+
+test "find: filter, projection, sort, skip, limit, options" {
+    let c = fresh("find")
+    if (c == null) { return }
+    let docs = new Array<BsonDocument>()
+    for (i in 0..50) { docs.push(bson("_id", i, "mod", i % 5, "name", "n${i}")) }
+    c.insertMany(docs)
+    let ids = fn(cur: MongoCursor) -> string { return Str.join(cur.toArray().mapTo(fn(d: BsonDocument) => d.getString("_id")), ",") }
+    assertEq(ids(c.find(bson("mod", 3), sort: bson("_id", -1), skip: 1, limit: 3)), "43,38,33")
+    assertEq(ids(c.find(bson("_id", bson("$in", [4, 2, 99])), sort: bson("_id", 1))), "2,4")
+    assertEq(c.find(bson("_id", 7), projection: bson("name", 1, "_id", 0)).first().toString(), "{\"name\":\"n7\"}")
+    assertEq(c.findOne(sort: bson("_id", -1)).getInt("_id"), 49 as long)
+    assertEq(c.findOne(bson("mod", 1), projection: bson("name", 0), sort: bson("_id", 1), skip: 2).toString(), "{\"_id\":11,\"mod\":1}")
+    assertEq(ids(c.find(bson("name", "N7"), options: bson("collation", bson("locale", "en", "strength", 2)))), "7")
+    assertEq(c.find().toArray().size(), 50)
+    assertEq(c.find(limit: 7, batchSize: 3).toArray().size(), 7)
+    assertEq(c.find(bson("_id", -1)).hasNext(), false)
+    assertEq(c.countDocuments(bson("mod", 2)), 10 as long)
+    assertEq(c.countDocuments(bson("mod", 2), skip: 3, limit: 20), 7 as long)
+    assertEq(c.countDocuments(bson("mod", 9)), 0 as long)
+    assertEq(Str.join(c.distinct("mod", bson("_id", bson("$lt", 3))).mapTo(fn(x: any) => "${x}"), ","), "0,1,2")
+    let e = mongoError(fn() { c.find(bson("$bad", 1)) })
+    assertEq("${e.code} ${e.codeName} ${e.sql}", "2 BadValue find")
+    assert(e.response.getInt("ok") == 0 as long)
+    assertEq(refused(fn() { c.find(limit: -1) }), "find: skip, limit and batchSize are not negative")
+    e = mongoError(fn() { c.find(bson("$where", "sleep(1000) || true"), maxTimeMs: 30) })
+    assertEq("${e.code} ${e.codeName}", "50 MaxTimeMSExpired")
+}
+
+fn openCursors(c: MongoClient) -> long { return c.database("admin").runCommand(bson("serverStatus", 1)).path("metrics.cursor.open.total") as long }
+
+test "cursors across many batches, and closed when dropped" {
+    let c = fresh("cursor")
+    if (c == null) { return }
+    let docs = new Array<BsonDocument>()
+    let all = 0 as long
+    for (i in 0..5000) { docs.push(bson("_id", i, "pad", Str.repeat("x", i % 300))); all += i % 300 }
+    c.insertMany(docs)
+    let sum = 0 as long
+    let n = 0
+    for (d in c.find(sort: bson("_id", 1), batchSize: 7)) { assertEq(d.getInt("_id"), n as long); sum += d.getString("pad").length; n += 1 }
+    assertEq(n, 5000)
+    assertEq(sum, all)
+    assertEq(openCursors(c.client), 0 as long)
+    // Left in the middle: by break, by going out of scope, by close.
+    let early = fn() { for (d in c.find(batchSize: 2)) { if (d.getInt("_id") >= 5) { break } } }
+    early()
+    assertEq(openCursors(c.client), 0 as long)
+    let cur = c.find(batchSize: 2)
+    assert(cur.next() != null && cur.isOpen() && cur.cursorId() != 0)
+    assertEq(openCursors(c.client), 1 as long)
+    cur.close()
+    cur.close()
+    assertEq("${openCursors(c.client)} ${cur.isOpen()} ${cur.hasNext()}", "0 false false")
+    assertEq(refused(fn() { cur.next() }), "the cursor has no more documents")
+    // One killed behind its back.
+    cur = c.find(batchSize: 2)
+    c.client.database("shop").runCommand(bson("killCursors", "cursor", "cursors", bsonArray(new BsonLong(cur.cursorId()))))
+    cur.next()
+    cur.next()
+    assertEq(mongoError(fn() { cur.next() }).codeName, "CursorNotFound")
+    // Two at once, and other commands between.
+    let a = c.find(batchSize: 3, sort: bson("_id", 1))
+    let b = c.find(batchSize: 4, sort: bson("_id", -1))
+    for (i in 0..50) { assertEq(a.next().getInt("_id") + b.next().getInt("_id"), 4999 as long); if (i % 10 == 0) { c.countDocuments() } }
+    // Dropped while the only connection is lent: closed when that comes back.
+    let one = MongoClient.open(uri("plain", "?maxPoolSize=1"))
+    let k = one.database().collection("cursor")
+    let held = k.find(batchSize: 2)
+    one.__with(fn(_c: MongoConnection) { held = null })
+    a.close()
+    b.close()
+    assertEq(openCursors(one), 0 as long)
+    one.close()
+}
+
+test "aggregate" {
+    let c = fresh("agg")
+    if (c == null) { return }
+    let docs = new Array<BsonDocument>()
+    for (i in 0..1000) { docs.push(bson("k", i % 10, "v", i)) }
+    c.insertMany(docs)
+    let r = c.aggregate([bson("$group", bson("_id", "$k", "sum", bson("$sum", "$v"))), bson("$sort", bson("_id", 1))], batchSize: 3).toArray()
+    assertEq(r.size(), 10)
+    assertEq(r[3].toString(), "{\"_id\":3,\"sum\":49800}")
+    assertEq(c.aggregate(new Array<BsonDocument>(), batchSize: 90).toArray().size(), 1000)
+    assertEq(c.aggregate([bson("$match", bson("k", 1)), bson("$out", "agg_out")]).toArray().size(), 0)
+    let out = c.client.database("shop").collection("agg_out")
+    assertEq(out.countDocuments(), 100 as long)
+    out.drop()
+    assertEq(c.client.database("admin").aggregate([bson("$currentOp", new BsonDocument()), bson("$limit", 1)]).toArray().size(), 1)
+    assertEq(mongoError(fn() { c.aggregate([bson("$nope", 1)]) }).code, 40324)
+}
+
+test "updates, replacements, upserts and deletes" {
+    let c = fresh("update")
+    if (c == null) { return }
+    c.insertMany([bson("_id", 1, "n", 1, "t", "a"), bson("_id", 2, "n", 2, "t", "a"), bson("_id", 3, "n", 3, "t", "b")])
+    assertEq(c.updateOne(bson("t", "a"), bson("$inc", bson("n", 10))).toString(), "matched 1, modified 1")
+    assertEq(c.updateMany(bson("t", "a"), bson("$set", bson("t", "c"))).toString(), "matched 2, modified 2")
+    assertEq(c.updateMany(bson("t", "c"), bson("$set", bson("t", "c"))).toString(), "matched 2, modified 0")
+    assertEq(c.updateOne(bson("_id", 9), bson("$set", bson("n", 9))).toString(), "matched 0, modified 0")
+    assertEq(c.updateOne(bson("_id", 9), bson("$set", bson("n", 9)), upsert: true).toString(), "matched 0, modified 0, upserted 9")
+    assertEq(c.updateOne(bson("_id", 9), bson("$set", bson("n", 10)), upsert: true).toString(), "matched 1, modified 1")
+    assertEq(c.updateMany(null, [bson("$set", bson("twice", bson("$multiply", ["$n", 2])))]).modified, 4 as long)
+    assertEq(c.findById(9).getInt("twice"), 20 as long)
+    assertEq(c.replaceOne(bson("_id", 3), bson("new", true)).toString(), "matched 1, modified 1")
+    assertEq(c.findById(3).toString(), "{\"_id\":3,\"new\":true}")
+    let up = c.replaceOne(bson("x", 1), bson("x", 1), upsert: true)
+    assert(up.upsertedId is ObjectId && c.findById(up.upsertedId).getInt("x") == 1 as long)
+    c.insertOne(bson("_id", 20, "l", [1, 5, 9]))
+    c.updateOne(bson("_id", 20), bson("$set", bson("l.$[big]", 0)), options: bson("arrayFilters", bsonArray(bson("big", bson("$gt", 4)))))
+    assertEq(c.findById(20).toString(), "{\"_id\":20,\"l\":[1,0,0]}")
+    assert(Str.contains(refused(fn() { c.updateOne(null, bson("n", 1)) }), "operators"))
+    assert(Str.contains(refused(fn() { c.updateOne(null, new BsonDocument()) }), "operators"))
+    assert(Str.contains(refused(fn() { c.replaceOne(null, bson("$set", bson("n", 1))) }), "whole document"))
+    let e = mongoError(fn() { c.updateOne(bson("_id", 1), bson("$set", bson("_id", 2))) })
+    assertEq("${e.code} ${e.writeErrors.size()} ${e.sql}", "66 1 update")
+    assertEq(c.deleteOne(bson("t", "c")), 1 as long)
+    assertEq(c.deleteOne(bson("t", "nope")), 0 as long)
+    assertEq(c.deleteMany(bson("_id", bson("$lt", 10))), 3 as long)
+    assertEq(c.deleteMany(null), 2 as long)
+}
+
+test "indexes, collections, databases and any command" {
+    let c = fresh("idx")
+    if (c == null) { return }
+    let db = c.client.database("shop")
+    assertEq(c.listIndexes().size(), 0)
+    assertEq(c.createIndex(bson("email", 1), unique: true), "email_1")
+    assertEq(c.createIndex(bson("email", 1), unique: true), "email_1")
+    assertEq(c.createIndex(bson("a", 1, "b", -1)), "a_1_b_-1")
+    assertEq(c.createIndex(bson("at", 1), name: "ttl", options: bson("expireAfterSeconds", 3600)), "ttl")
+    let all = c.listIndexes()
+    assertEq(Str.join(all.mapTo(fn(d: BsonDocument) => d.getString("name")), ","), "_id_,email_1,a_1_b_-1,ttl")
+    assert(all[1].getBool("unique") && all[3].getInt("expireAfterSeconds") == 3600 as long)
+    c.insertOne(bson("email", "a"))
+    let e = mongoError(fn() { c.insertOne(bson("email", "a")) })
+    assert(e.isDuplicateKey())
+    assertEq(mongoError(fn() { c.updateOne(bson("email", "b"), bson("$set", bson("x", 1)), upsert: true); c.updateOne(bson("email", "b"), bson("$set", bson("email", "a"))) }).isDuplicateKey(), true)
+    c.dropIndex("ttl")
+    c.dropIndex(bson("a", 1, "b", -1))
+    assertEq(mongoError(fn() { c.dropIndex("ttl") }).codeName, "IndexNotFound")
+    assertEq(c.listIndexes().size(), 2)
+    db.createCollection("capped", bson("capped", true, "size", 4096))
+    assert(db.listCollections(bson("name", "capped"))[0].getDocument("options").getBool("capped"))
+    assert(db.collectionNames().contains("idx") && db.collectionNames().contains("capped"))
+    assertEq(mongoError(fn() { db.createCollection("capped", bson("capped", false)) }).codeName, "NamespaceExists")
+    assert(db.collection("capped").drop())
+    let gone = db.collection("not_there").drop()
+    assert(!db.collectionNames().contains("not_there"), "${gone}")
+    assert(c.client.databaseNames().contains("shop"))
+    assert(c.client.listDatabases()[0].has("sizeOnDisk"))
+    let other = c.client.database("gravdb_other")
+    other.collection("x").insertOne(bson("a", 1))
+    other.drop()
+    assert(!c.client.databaseNames().contains("gravdb_other"))
+    let cmd = bson("ping", 1)
+    assertEq(db.runCommand(cmd).toString(), "{\"ok\":1.0}")
+    assertEq(cmd.size(), 1)                         // (the caller's own stays as it was)
+    e = mongoError(fn() { db.runCommand(bson("noSuchThing", 1)) })
+    assertEq("${e.code} ${e.codeName} ${e.sql}", "59 CommandNotFound noSuchThing")
+    e = mongoError(fn() { db.runCommand(bson("insert", "idx", "documents", bsonArray(bson("email", "a")))) })
+    assert(e.isDuplicateKey())
+    assert(refused(fn() { db.runCommand(new BsonDocument()) }) != "")
+    assert(c.client.ping() && Str.contains(c.client.serverVersion(), "."))
+}
+
+test "write concerns, read preferences and read concerns" {
+    if (!replica()) { return }
+    let c = MongoClient.open(uri("replica", "?replicaSet=rs0&w=majority&readConcernLevel=majority"))
+    let k = c.database().collection("wc")
+    k.insertOne(bson("_id", 1))
+    assertEq(k.countDocuments(), 1 as long)
+    // One member cannot give two confirmations: the write is made, and the error says so.
+    let e = mongoError(fn() { k.withWriteConcern(new WriteConcern(2, timeoutMs: 100)).insertOne(bson("_id", 2)) })
+    assert(e != null && e.writeConcernError != null && e.writeErrors.isEmpty() && !e.isDuplicateKey())
+    assertEq("${e.code} ${e.codeName} ${e.inserted}", "100 UnsatisfiableWriteConcern 1")
+    assertEq(k.withReadConcern("local").countDocuments(), 2 as long)
+    e = mongoError(fn() { k.withWriteConcern(new WriteConcern(2, timeoutMs: 100)).updateOne(bson("_id", 2), bson("$set", bson("a", 1))) })
+    assert(e != null && e.writeConcernError != null)
+    e = mongoError(fn() { k.withWriteConcern(new WriteConcern(2, timeoutMs: 100)).insertOne(bson("_id", 2)) })
+    assert(e.isDuplicateKey())
+    k.updateOne(bson("_id", 1), bson("$set", bson("a", 1)))   // (confirmed by a majority, and so all before it)
+    for (mode in ["primary", "primaryPreferred", "secondaryPreferred", "nearest"]) { assertEq(k.withReadPreference(new ReadPreference(mode)).find().toArray().size(), 2) }
+    assertEq(k.withReadConcern("local").find().toArray().size(), 2)
+    assertEq(mongoError(fn() { k.withReadConcern("nonsense").find() }).codeName, "BadValue")
+    // Not acknowledged: no answer is waited for, and the connection goes on.
+    let quiet = k.withWriteConcern(new WriteConcern(0))
+    quiet.insertOne(bson("_id", 3))
+    quiet.insertOne(bson("_id", 3))                 // (fails without a word)
+    assertEq(quiet.deleteOne(bson("_id", 1)), -1 as long)
+    assertEq(quiet.updateOne(bson("_id", 2), bson("$set", bson("q", 1))).matched, -1 as long)
+    let until = Time.monotonicMs() + 5000
+    while ((k.countDocuments() != 2 as long || k.findById(2).getInt("q") != 1 as long) && Time.monotonicMs() < until) { Thread.sleepMs(10) }
+    assertEq(k.countDocuments(), 2 as long)
+    c.close()
+    assert(Str.contains(refused(fn() { MongoClient.open(uri("replica", "?replicaSet=other")) }), "is not in the replica set 'other' but in 'rs0'"))
+    let direct = MongoClient.open(uri("replica", "?directConnection=true"))
+    assertEq(direct.database().collection("wc").find().toArray().size(), 2)
+    direct.close()
+    assert(refused(fn() { new WriteConcern(-1) }) != "" && refused(fn() { new WriteConcern(1.5) }) != "")
+}
+
+test "signing in: SCRAM-SHA-256, SCRAM-SHA-1, authSource, TLS" {
+    if (!locked()) { return }
+    let port = Servers.ports.get("auth")
+    let who = fn(u: string) -> string {
+        let c = MongoClient.open(u)
+        let r = c.database("admin").runCommand(bson("connectionStatus", 1))
+        c.database("shop").collection("auth").insertOne(bson("by", u))
+        c.close()
+        return "${(r.path("authInfo.authenticatedUsers.0.user"))}@${(r.path("authInfo.authenticatedUsers.0.db"))}"
+    }
+    let at = "@127.0.0.1:${port}"
+    assertEq(who("mongodb://root:r00t" + at), "root@admin")
+    assertEq(who("mongodb://root:r00t" + at + "/?authMechanism=SCRAM-SHA-1"), "root@admin")
+    assertEq(who("mongodb://root:r00t" + at + "/shop?authSource=admin&authMechanism=SCRAM-SHA-256"), "root@admin")
+    assertEq(who("mongodb://old:sha%20one" + at), "old@admin")
+    assertEq(who("mongodb://local:x" + at + "/shop"), "local@shop")
+    assertEq(who("mongodb://local:x" + at + "/?authSource=shop"), "local@shop")
+    // The password's other way of being written gives the same key (SASLprep).
+    assertEq(who("mongodb://a%2Cb%3Dc%40d:p%3A%2F%3F%23%5B%5D%40%25%20%C2%AA%C2%AD%E2%85%A8" + at), "a,b=c@d@admin")
+    assertEq(who("mongodb://a%2Cb%3Dc%40d:p%3A%2F%3F%23%5B%5D%40%25%20aIX" + at), "a,b=c@d@admin")
+    for (bad in ["mongodb://root:wrong" + at, "mongodb://nobody:x" + at, "mongodb://local:x" + at, "mongodb://old:sha%20one" + at + "/?authMechanism=SCRAM-SHA-256"]) {
+        let e = mongoError(fn() { MongoClient.open(bad) })
+        assertEq(e.code == 18 || e.codeName == "MechanismUnavailable" || e.code == 334, true, "${e.code} ${e.message()}")
+        assert(!Str.contains(e.message(), "wrong"))
+    }
+    let open = MongoClient.open("mongodb://127.0.0.1:${port}")
+    let e = mongoError(fn() { open.database("shop").collection("auth").findOne() })
+    assertEq("${e.code} ${e.codeName}", "13 Unauthorized")
+    open.close()
+    // Over TLS: its certificate is for localhost, and trusted only by the file.
+    let ca = "&tlsCAFile=" + Servers.folder() + "/ca.pem"
+    assertEq(who("mongodb://root:r00t@localhost:${port}/?tls=true" + ca), "root@admin")
+    assertEq(who("mongodb://root:r00t@127.0.0.1:${port}/?tls=true&tlsInsecure=true"), "root@admin")
+    assertEq(mongoError(fn() { MongoClient.open("mongodb://root:r00t@localhost:${port}/?tls=true") }).isNetwork(), true)
+    let c = MongoClient.open("mongodb://root:r00t@localhost:${port}/shop?authSource=admin&tls=true" + ca)
+    let b = new Bytes()
+    for (i in 0..3000000) { b.appendByte((i * 7 % 251) as byte) }
+    c.database().collection("tls").insertOne(bson("_id", 1, "b", b))
+    assert(c.database().collection("tls").findById(1).getBytes("b") == b)
+    c.close()
+}
+
+test "a client shared by threads: pool" {
+    let c = fresh("pool")
+    if (c == null) { return }
+    let client = MongoClient.open(uri("plain", "?maxPoolSize=3"))
+    let k = client.database().collection("pool")
+    let failed = new AtomicInt(0)
+    let threads = new Array<Thread>()
+    for (t in 0..8) {
+        threads.push(Thread.spawn(fn() {
+            try {
+                for (i in 0..60) {
+                    let id = k.insertOne(bson("t", t, "i", i))
+                    if (k.findById(id).getInt("i") != i as long) { failed.increment() }
+                    if (i % 10 == 0) {
+                        let n = 0
+                        for (d in k.find(bson("t", t), batchSize: 4)) { if (d.getInt("t") != t as long) { failed.increment() } n += 1; if (n == 17) { break } }
+                    }
+                    k.updateOne(bson("_id", "total"), bson("$inc", bson("n", 1)), upsert: false)
+                    if (mongoError(fn() { k.insertOne(bson("_id", id)) }) == null) { failed.increment() }
+                }
+            } catch (e: Exception) { print("thread ${t}: " + e.message()); failed.increment() }
+        }))
+    }
+    for (t in threads) { t.join() }
+    assertEq(failed.get(), 0)
+    assertEq(k.countDocuments(), 480 as long)
+    assert(client.opened() <= 3 && client.idleCount() <= 3, "${client.opened()} opened")
+    assertEq(openCursors(client), 0 as long)
+    // All in use: one waits as long as it is told to.
+    let tight = MongoClient.open(uri("plain", "?maxPoolSize=1&waitQueueTimeoutMS=50"))
+    let m = ""
+    tight.__with(fn(_c: MongoConnection) { m = mongoError(fn() { tight.database().runCommand(bson("ping", 1)) }).message() })
+    assertEq(m, "no connection became free in 50 ms: all 1 are in use")
+    assert(tight.ping())
+    tight.close()
+    client.close()
+    assertEq(refused(fn() { client.database().runCommand(bson("ping", 1)) }), "the MongoDB client is closed")
+    assertEq(client.isOpen(), false)
+}
+
+// ── sessions and transactions ────────────────────────────────────────────────
+
+// A client of the replica set of one, and an empty collection of it; null without mongod.
+fn member(name: string, rest: string = "") -> MongoCollection {
+    if (!replica()) { return null }
+    let c = MongoClient.open(uri("replica", "?replicaSet=rs0" + rest)).database().collection(name)
+    c.drop()
+    c.client.database("shop").createCollection(name)
+    return c
+}
+// Has the server fail the next `times` of these commands as `how` says.
+fn failing(c: MongoClient, times: int, commands: Array<string>, how: BsonDocument) {
+    c.database("admin").runCommand(bson("configureFailPoint", "failCommand", "mode", bson("times", times), "data", bson("failCommands", commands).setAll(how)))
+}
+fn cut() -> BsonDocument { return bson("closeConnection", true) }
+
+test "sessions: every operation takes one, and they are used again" {
+    let c = member("sess")
+    if (c == null) { return }
+    let client = c.client
+    let db = client.database()
+    let s = client.startSession()
+    assertEq(s.id().getBytes("id").size(), 16)
+    assert(!s.inTransaction() && s.isOpen() && s.operationTime == null)
+    c.insertOne(bson("_id", 1, "n", 1), session: s)
+    assert(s.operationTime != null)
+    let docs = new Array<BsonDocument>()
+    for (i in 2..40) { docs.push(bson("_id", i, "n", i)) }
+    c.insertMany(docs, session: s)
+    assertEq(c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s).modified, 1 as long)
+    assertEq(c.updateMany(null, bson("$inc", bson("n", 1)), session: s).modified, 39 as long)
+    assertEq(c.replaceOne(bson("_id", 2), bson("n", 0), session: s).modified, 1 as long)
+    assertEq(c.deleteOne(bson("_id", 3), session: s) + c.deleteMany(bson("_id", 4), session: s), 2 as long)
+    assertEq(c.find(batchSize: 5, session: s).toArray().size(), 37)
+    assertEq(c.findOne(bson("_id", 1), session: s).getInt("n"), 3 as long)
+    assertEq(c.findById(1, session: s).getInt("n"), 3 as long)
+    assertEq(c.countDocuments(session: s) + c.estimatedCount(session: s), 74 as long)
+    assertEq(c.distinct("n", bson("_id", 1), session: s).size(), 1)
+    assertEq(c.aggregate([bson("$match", bson("_id", 5))], session: s).toArray().size(), 1)
+    assertEq(c.findOneAndUpdate(bson("_id", 5), bson("$set", bson("n", 9)), session: s).getInt("_id"), 5 as long)
+    assertEq(c.findOneAndReplace(bson("_id", 5), bson("n", 8), session: s).getInt("n"), 9 as long)
+    assertEq(c.findOneAndDelete(bson("_id", 5), session: s).getInt("n"), 8 as long)
+    assertEq(c.bulkWrite([MongoWrite.deleteOne(bson("_id", 6))], session: s).deleted, 1 as long)
+    assertEq(c.createIndex(bson("n", 1), session: s), "n_1")
+    assertEq(c.listIndexes(session: s).size(), 2)
+    c.dropIndex("n_1", session: s)
+    assert(db.collectionNames(session: s).contains("sess") && client.databaseNames(session: s).contains("shop"))
+    db.createCollection("sess2", session: s)
+    assert(db.collection("sess2").drop(session: s))
+    db.runCommand(bson("ping", 1), session: s)
+    // A cursor of a session goes on in it, and is closed with it.
+    let cur = c.find(batchSize: 2, session: s)
+    cur.next()
+    cur.close()
+    assertEq(openCursors(client), 0 as long)
+    // Reads in it come after the writes in it.
+    let seen = client.startSession()
+    seen.advanceOperationTime(s.operationTime)
+    assertEq(c.countDocuments(session: seen), 35 as long)
+    assert(!MongoClient.__later(s.operationTime, seen.operationTime))
+    let loose = client.startSession(causalConsistency: false)
+    assertEq(c.countDocuments(session: loose), 35 as long)
+    // Its id serves the next one.
+    let id = s.id()
+    s.close()
+    s.close()
+    assert(!s.isOpen())
+    assert(client.startSession().id() == id)
+    assertEq(refused(fn() { c.countDocuments(session: s) }), "the MongoDB session is closed")
+    let other = MongoClient.open(uri("replica"))
+    assertEq(refused(fn() { other.database().collection("sess").countDocuments(session: loose) }), "the session belongs to another MongoDB client")
+    assert(Str.contains(refused(fn() { c.withWriteConcern(new WriteConcern(0)).insertOne(bson("a", 1), session: loose) }), "w: 0"))
+    other.close()
+    client.close()
+}
+
+test "sessions: transactions are all or nothing" {
+    let c = member("tx")
+    if (c == null) { return }
+    let s = c.client.startSession()
+    c.insertMany([bson("_id", "a", "n", 10), bson("_id", "b", "n", 0)])
+    s.startTransaction()
+    assert(s.inTransaction())
+    c.updateOne(bson("_id", "a"), bson("$inc", bson("n", -5)), session: s)
+    c.updateMany(bson("_id", "b"), bson("$inc", bson("n", 5)), session: s)
+    c.insertMany([bson("_id", "c"), bson("_id", "d")], session: s)
+    c.bulkWrite([MongoWrite.insertOne(bson("_id", "e")), MongoWrite.deleteOne(bson("_id", "d")), MongoWrite.replaceOne(bson("_id", "c"), bson("n", 1))], session: s)
+    assertEq(c.findOneAndUpdate(bson("_id", "e"), bson("$set", bson("n", 7)), returnNew: true, session: s).getInt("n"), 7 as long)
+    // Seen inside of it, and not outside.
+    assertEq(c.countDocuments(session: s), 4 as long)
+    assertEq(c.find(sort: bson("_id", 1), batchSize: 1, session: s).toArray().size(), 4)
+    assertEq(c.countDocuments(), 2 as long)
+    assertEq(c.findById("a").getInt("n"), 10 as long)
+    s.commitTransaction()
+    s.commitTransaction()                           // (again: it is known to be done)
+    assert(!s.inTransaction())
+    assertEq("${c.findById("a").getInt("n")} ${c.findById("b").getInt("n")} ${c.countDocuments()}", "5 5 4")
+    s.startTransaction(new MongoTransactionOptions("snapshot", WriteConcern.majority(), 5000))
+    c.deleteMany(null, session: s)
+    let open = c.find(batchSize: 1, session: s)
+    assertEq(c.countDocuments(session: s), 0 as long)
+    s.abortTransaction()
+    assertEq(c.countDocuments(), 4 as long)
+    // A cursor does not outlive its transaction.
+    s.startTransaction()
+    open = c.find(batchSize: 1, session: s)
+    open.next()
+    s.abortTransaction()
+    assertEq(refused(fn() { open.hasNext() }), "the cursor's transaction is over")
+    // Out of order.
+    assertEq(refused(fn() { s.commitTransaction() }), "the transaction was aborted: it cannot be committed")
+    assertEq(refused(fn() { s.abortTransaction() }), "the transaction was aborted already")
+    s.startTransaction()
+    assertEq(refused(fn() { s.startTransaction() }), "the session has a transaction open already")
+    s.commitTransaction()                           // (nothing in it)
+    assertEq(refused(fn() { s.abortTransaction() }), "the transaction was committed: it cannot be aborted")
+    assertEq(refused(fn() { c.client.startSession().commitTransaction() }), "there is no transaction to commit")
+    assert(refused(fn() { new MongoTransactionOptions(writeConcern: new WriteConcern(0)) }) != "")
+    // A session that is dropped with one open aborts it.
+    let drop = fn() { let t = c.client.startSession(); t.startTransaction(); c.insertOne(bson("_id", "z"), session: t) }
+    drop()
+    c.insertOne(bson("_id", "z"))
+    // An error in one, then nothing of it is saved.
+    let e = mongoError(fn() { s.withTransaction(fn() { c.insertOne(bson("_id", "y"), session: s); c.insertOne(bson("_id", "z"), session: s) }) })
+    assert(e.isDuplicateKey() && c.findById("y") == null && !s.inTransaction())
+    // A write concern and a read concern of the collection's are not for its operations.
+    let k = c.withWriteConcern(WriteConcern.majority()).withReadConcern("majority").withReadPreference(new ReadPreference("nearest"))
+    s.withTransaction(fn() { k.insertOne(bson("_id", "k"), session: s); assertEq(k.findById("k", session: s).size(), 1) })
+    s.close()
+    c.client.close()
+    // A server alone has none.
+    let p = fresh("tx")
+    let t = p.client.startSession()
+    p.insertOne(bson("_id", 1), session: t)
+    e = mongoError(fn() { t.withTransaction(fn() { p.insertOne(bson("_id", 2), session: t) }) })
+    assert(Str.contains(e.message(), "replica set"), e.message())
+    t.close()
+}
+
+test "sessions: withTransaction does it again when it should" {
+    let c = member("again")
+    if (c == null) { return }
+    let client = c.client
+    c.insertOne(bson("_id", 1, "n", 0))
+    let s = client.startSession()
+    let runs = 0
+    // Another transaction is in the way the first time.
+    let other = client.startSession()
+    other.startTransaction()
+    c.updateOne(bson("_id", 1), bson("$inc", bson("n", 100)), session: other)
+    s.withTransaction(fn() {
+        runs += 1
+        if (runs == 2) { other.commitTransaction() }
+        c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s)
+    })
+    assert(runs >= 2)
+    assertEq(c.findById(1).getInt("n"), 101 as long)
+    // The connection breaks in it: all of it again.
+    runs = 0
+    s.withTransaction(fn() {
+        runs += 1
+        if (runs == 1) { failing(client, 1, ["update"], cut()) }
+        c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s)
+    })
+    assertEq("${runs} ${c.findById(1).getInt("n")}", "2 102")
+    // The commit's answer is lost, twice: only the commit again.
+    for (how in [cut(), bson("errorCode", 91, "errorLabels", ["RetryableWriteError"]), bson("writeConcernError", bson("code", 64, "errmsg", "slow"))]) {
+        runs = 0
+        let was = c.findById(1).getInt("n")
+        s.withTransaction(fn() {
+            runs += 1
+            c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s)
+            failing(client, 2, ["commitTransaction"], how)
+        })
+        assertEq("${runs} ${c.findById(1).getInt("n") - was}", "1 1", how.toString())
+    }
+    // By hand: one lost answer is not noticed, two are told with the label.
+    s.startTransaction()
+    c.insertOne(bson("_id", 2), session: s)
+    failing(client, 1, ["commitTransaction"], cut())
+    s.commitTransaction()
+    s.startTransaction()
+    c.insertOne(bson("_id", 3), session: s)
+    failing(client, 2, ["commitTransaction"], cut())
+    let e = mongoError(fn() { s.commitTransaction() })
+    assert(e.isNetwork() && e.hasLabel("UnknownTransactionCommitResult"))
+    s.commitTransaction()
+    assertEq(c.countDocuments(), 3 as long)
+    // Aborting says nothing of what fails, and an exception of the program's own goes through.
+    failing(client, 2, ["abortTransaction"], cut())
+    let m = refused(fn() { s.withTransaction(fn() { c.insertOne(bson("_id", 4), session: s); throw new StateError("enough") }) })
+    assertEq(m, "enough")
+    assertEq(c.countDocuments(), 3 as long)
+    // In a transaction an operation is not tried again by itself.
+    s.startTransaction()
+    c.insertOne(bson("_id", 5), session: s)
+    failing(client, 1, ["find"], cut())
+    e = mongoError(fn() { c.findOne(session: s) })
+    assert(e.hasLabel("TransientTransactionError") && !e.hasLabel("RetryableWriteError"))
+    s.abortTransaction()
+    // No later than a deadline.
+    let from = Time.monotonicMs()
+    let why = ""
+    other.startTransaction()
+    c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: other)
+    try { s.withTransaction(fn() { c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s) }, ctx: Context.withTimeout(300)) } catch (x: TimeoutError) { why = x.message() }
+    other.abortTransaction()
+    assertEq(why, "deadline exceeded")
+    assert(Time.monotonicMs() - from < 5000 && !s.inTransaction())
+    c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s)     // (the session goes on without it)
+    s.close()
+    client.close()
+}
+
+test "sessions: transactions of many threads" {
+    let c = member("threads")
+    if (c == null) { return }
+    let accounts = new Array<BsonDocument>()
+    for (i in 0..6) { accounts.push(bson("_id", i, "n", 1000)) }
+    c.insertMany(accounts)
+    let failed = new AtomicInt(0)
+    let threads = new Array<Thread>()
+    for (t in 0..6) {
+        threads.push(Thread.spawn(fn() {
+            let s = c.client.startSession()
+            let rnd = new Rng(t)
+            try {
+                for (_i in 0..25) {
+                    let a = rnd.nextInt(0, 5)
+                    let b = (a + rnd.nextInt(1, 5)) % 6
+                    s.withTransaction(fn() {
+                        c.updateOne(bson("_id", a), bson("$inc", bson("n", -1)), session: s)
+                        c.updateOne(bson("_id", b), bson("$inc", bson("n", 1, "in", 1)), session: s)
+                    })
+                    let sum = 0 as long
+                    s.withTransaction(fn() { sum = 0; for (d in c.find(batchSize: 2, session: s)) { sum += d.getInt("n") } }, new MongoTransactionOptions("snapshot"))
+                    if (sum != 6000 as long) { failed.increment() }
+                }
+            } catch (e: Exception) { print("thread ${t}: " + e.message()); failed.increment() }
+            s.close()
+        }))
+    }
+    for (t in threads) { t.join() }
+    assertEq(failed.get(), 0)
+    let r = c.aggregate([bson("$group", bson("_id", null, "n", bson("$sum", "$n"), "in", bson("$sum", "$in")))]).first()
+    assertEq("${r.getInt("n")} ${r.getInt("in")}", "6000 150")
+    c.client.close()
+}
+
+test "retries: a write is made once, whatever breaks" {
+    let c = member("retry")
+    if (c == null) { return }
+    let client = c.client
+    let n = fn() -> long { return c.findById(1).getInt("n") }
+    c.insertOne(bson("_id", 1, "n", 0))
+    // The connection breaks before the write, or the server says it is stepping down.
+    for (how in [cut(), bson("errorCode", 10107, "errorLabels", ["RetryableWriteError"]), bson("writeConcernError", bson("code", 91, "errmsg", "bye"), "errorLabels", ["RetryableWriteError"])]) {
+        let was = n()
+        failing(client, 1, ["update"], how)
+        assertEq(c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1))).modified, 1 as long, how.toString())
+        assertEq(n() - was, 1 as long, how.toString())
+    }
+    // It breaks after the write: the second try finds it done.
+    let after = fn() { client.database("admin").runCommand(bson("configureFailPoint", "onPrimaryTransactionalWrite", "mode", bson("times", 1), "data", cut())) }
+    let was = n()
+    after()
+    assertEq(c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1))).modified, 1 as long)
+    after()
+    assertEq(c.findOneAndUpdate(bson("_id", 1), bson("$inc", bson("n", 1)), returnNew: true).getInt("n"), was + 2)
+    after()
+    c.insertOne(bson("_id", 2))
+    after()
+    c.insertMany([bson("_id", 3), bson("_id", 4)])
+    after()
+    assertEq(c.deleteOne(bson("_id", 2)), 1 as long)
+    after()
+    let r = c.bulkWrite([MongoWrite.insertOne(bson("_id", 5)), MongoWrite.insertOne(bson("_id", 6)), MongoWrite.updateOne(bson("_id", 5), bson("$inc", bson("n", 1)))])
+    assertEq(r.toString(), "inserted 2, matched 1, modified 1, deleted 0, upserted 0")
+    let s = client.startSession()
+    after()
+    c.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s)
+    s.close()
+    assertEq(n(), was + 3)
+    assertEq(c.countDocuments(), 5 as long)
+    // Once more, and no more.
+    failing(client, 2, ["insert"], cut())
+    let e = mongoError(fn() { c.insertOne(bson("_id", 7)) })
+    assert(e.isNetwork() && e.hasLabel("RetryableWriteError") && c.findById(7) == null)
+    // Not those that touch many, nor the ones that make no sense twice, nor when it is turned off.
+    failing(client, 1, ["update"], cut())
+    assert(mongoError(fn() { c.updateMany(null, bson("$inc", bson("n", 1))) }).isNetwork())
+    failing(client, 1, ["delete"], cut())
+    assert(mongoError(fn() { c.bulkWrite([MongoWrite.deleteOne(bson("_id", 1)), MongoWrite.deleteMany(bson("_id", 1))]) }).isNetwork())
+    failing(client, 1, ["ping"], cut())
+    assert(!client.ping() && client.ping())
+    let plain = MongoClient.open(uri("replica", "?retryWrites=false&retryReads=false"))
+    let k = plain.database().collection("retry")
+    failing(client, 1, ["insert"], cut())
+    assert(mongoError(fn() { k.insertOne(bson("_id", 8)) }).isNetwork())
+    failing(client, 1, ["find"], cut())
+    assert(mongoError(fn() { k.findOne() }).isNetwork())
+    plain.close()
+    client.close()
+}
+
+test "retries: a read is asked again" {
+    let c = member("reread")
+    if (c == null) { return }
+    let client = c.client
+    c.insertMany([bson("n", 1), bson("n", 2), bson("n", 3), bson("n", 4), bson("n", 5)])
+    for (how in [cut(), bson("errorCode", 11602), bson("errorCode", 91)]) {
+        failing(client, 1, ["find", "aggregate", "count", "distinct", "listCollections", "listIndexes", "listDatabases"], how)
+        assertEq(c.find().toArray().size(), 5)
+        for (f in [fn() { c.findById(1) }, fn() { c.countDocuments() }, fn() { c.estimatedCount() }, fn() { c.distinct("n") }, fn() { c.listIndexes() },
+                   fn() { client.database().collectionNames() }, fn() { client.databaseNames() }]) {
+            failing(client, 1, ["find", "aggregate", "count", "distinct", "listCollections", "listIndexes", "listDatabases"], how)
+            f()
+        }
+    }
+    failing(client, 2, ["find"], cut())
+    assert(mongoError(fn() { c.findOne() }).isNetwork())
+    failing(client, 1, ["find"], bson("errorCode", 2))
+    assertEq(mongoError(fn() { c.findOne() }).code, 2)
+    failing(client, 1, ["getMore"], cut())
+    assert(mongoError(fn() { c.find(batchSize: 2).toArray() }).isNetwork())
+    client.close()
+}
+
+// ── replica sets ─────────────────────────────────────────────────────────────
+
+fn setArgs() -> Array<string> { return ["--replSet", "rs3", "--setParameter", "enableTestCommands=1", "--setParameter", "shutdownTimeoutMillisForSignaledShutdown=100"] }
+// Three members; the names of their processes are m0, m1 and m2.
+fn three() -> bool {
+    if (!Servers.has("mongod")) { return false }
+    if (Servers.ports.containsKey("m0")) { return true }
+    let members = new Array<BsonDocument>()
+    for (i in 0..3) { members.push(bson("_id", i, "host", "127.0.0.1:${Servers.start("m${i}", setArgs())}", "tags", bson("n", "${i}", "kind", i == 0 ? "a" : "b"))) }
+    let c = MongoClient.open(uri("m0", "?directConnection=true"))
+    c.database("admin").runCommand(bson("replSetInitiate", bson("_id", "rs3", "members", members, "settings", bson("electionTimeoutMillis", 1000, "heartbeatIntervalMillis", 200))))
+    c.close()
+    settled()
+    return true
+}
+// Waits until there are a primary and two secondaries, as the set itself sees it.
+fn settled() {
+    let until = Time.monotonicMs() + 60000
+    while (true) {
+        let good = 0
+        for (i in 0..3) {
+            try {
+                let c = MongoClient.open(uri("m${i}", "?directConnection=true&connectTimeoutMS=1000"))
+                let n = 0
+                for (m in MongoDatabase.__documents(c.database("admin").runCommand(bson("replSetGetStatus", 1)), "members")) { let x = m.getInt("state"); n += x == 1 as long ? 10 : x == 2 as long ? 1 : 0 }
+                if (n == 12) { good += 1 }
+                c.close()
+            } catch (e: MongoError) { }             // (not up yet)
+        }
+        if (good == 3) { return }
+        if (Time.monotonicMs() > until) { throw new StateError("the replica set does not settle") }
+        Thread.sleepMs(50)
+    }
+}
+fn known(c: MongoClient, kind: string) -> Array<string> { let out = new Array<string>(); for ((a, k) in c.servers()) { if (k == kind) { out.push(a) } } return out }
+fn nameOf(address: string) -> string { for (i in 0..3) { if (address == "127.0.0.1:${Servers.ports.get("m${i}")}") { return "m${i}" } } return "" }
+fn eventually(what: string, f: fn() -> bool) { let until = Time.monotonicMs() + 30000; while (!f()) { assert(Time.monotonicMs() < until, what); Thread.sleepMs(20) } }
+
+test "set of three: members are found from one, and reads go where they should" {
+    if (!three()) { return }
+    // From any of them, or from a list with a dead one.
+    for (i in 0..3) {
+        let c = MongoClient.open(uri("m${i}"))
+        c.database().collection("found").updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), upsert: true)
+        eventually("all known", fn() => known(c, "primary").size() == 1 && known(c, "secondary").size() == 2)
+        c.close()
+    }
+    let c = MongoClient.open("mongodb://127.0.0.1:${Net.freePort()},127.0.0.1:${Servers.ports.get("m2")}/shop?replicaSet=rs3&localThresholdMS=60000")
+    eventually("all known", fn() => known(c, "primary").size() == 1 && known(c, "secondary").size() == 2)
+    assertEq(c.servers().size(), 3)
+    // Who answers, for each preference.
+    let who = fn(p: ReadPreference) -> HashSet<string> {
+        let out = new HashSet<string>()
+        for (_i in 0..12) { out.add(c.database("admin").runCommand(bson("hello", 1), readPreference: p).getString("me")) }
+        return out
+    }
+    let primary = known(c, "primary")[0]
+    assert(who(new ReadPreference("primary")).size() == 1 && who(null).contains(primary))
+    assert(who(new ReadPreference("primaryPreferred")).contains(primary))
+    for (mode in ["secondary", "secondaryPreferred"]) { let w = who(new ReadPreference(mode)); assert(w.size() == 2 && !w.contains(primary), mode) }
+    assertEq(who(new ReadPreference("nearest")).size(), 3)
+    let one = who(new ReadPreference("nearest", [bson("n", "7"), bson("n", "2", "kind", "b")]))
+    assert(one.size() == 1 && nameOf(one.iterator().next()) == "m2")
+    assertEq(who(new ReadPreference("secondary", maxStalenessSeconds: 90)).size(), 2)
+    assert(Str.contains(refused(fn() { who(new ReadPreference("secondary", maxStalenessSeconds: 5)) }), "90 or more"))
+    // Cursors stay with the member that has them; a session reads its own writes from any of them.
+    let k = c.database().collection("spread")
+    k.drop()
+    let docs = new Array<BsonDocument>()
+    for (i in 0..500) { docs.push(bson("_id", i)) }
+    k.withWriteConcern(new WriteConcern(3)).insertMany(docs)
+    let far = k.withReadPreference(new ReadPreference("secondary"))
+    let cursors = new Array<MongoCursor>()
+    for (_i in 0..6) { cursors.push(far.find(batchSize: 7)) }
+    for (cur in cursors) { assertEq(cur.toArray().size(), 500) }
+    let s = c.startSession()
+    for (i in 500..560) { k.insertOne(bson("_id", i), session: s); assert(far.findById(i, session: s) != null, "${i}") }
+    // Writes go to the primary whatever the preference, and so does all of a transaction.
+    far.insertOne(bson("_id", "w"))
+    s.withTransaction(fn() { far.insertOne(bson("_id", "t"), session: s); assert(far.findById("t", session: s) != null) })
+    assertEq(far.aggregate([bson("$limit", 1), bson("$out", "spread_out")]).toArray().size(), 0)
+    s.close()
+    c.close()
+    // One that is not to be found.
+    let few = MongoClient.open(uri("m0", "?serverSelectionTimeoutMS=300&readPreference=secondary&readPreferenceTags=n:9"))
+    let e = mongoError(fn() { few.database().collection("spread").findOne() })
+    assertEq("${e.code} ${e.codeName}", "133 FailedToSatisfyReadPreference")
+    assert(Str.contains(e.message(), "is primary"), e.message())
+    few.close()
+    // Only the one that was named.
+    let direct = MongoClient.open("mongodb://" + nameless("secondary") + "/shop?directConnection=true")
+    assertEq("${direct.servers().size()} ${direct.database().collection("spread").findById(3).size()}", "1 1")
+    assertEq(mongoError(fn() { direct.database().collection("spread").insertOne(bson("a", 1)) }).codeName, "NotWritablePrimary")
+    direct.close()
+}
+// The address of a member of that kind.
+fn nameless(kind: string) -> string {
+    let c = MongoClient.open(uri("m0"))
+    eventually("a " + kind, fn() => !known(c, kind).isEmpty())
+    let a = known(c, kind)[0]
+    c.close()
+    return a
+}
+
+// Writes with threads while `disturb` runs; every write is made, and made once.
+fn writing(name: string, disturb: fn(MongoClient)) {
+    let c = MongoClient.open(uri("m0", "?w=majority"))
+    let k = c.database().collection(name)
+    k.drop()
+    k.insertOne(bson("_id", "sum", "n", 0))
+    let stop = new AtomicInt(0)
+    let failed = new AtomicInt(0)
+    let made = new AtomicInt(0)
+    let threads = new Array<Thread>()
+    for (t in 0..4) {
+        threads.push(Thread.spawn(fn() {
+            let i = 0
+            while (stop.get() == 0) {
+                try {
+                    k.insertOne(bson("_id", "${t}-${i}"))
+                    k.updateOne(bson("_id", "sum"), bson("$inc", bson("n", 1)))
+                    if (k.withReadPreference(new ReadPreference("primaryPreferred")).findById("sum") == null) { failed.increment() }
+                    made.increment()
+                } catch (e: Exception) { print("${t}-${i}: " + e.message()); failed.increment() }
+                i += 1
+            }
+        }))
+    }
+    let go = fn(n: long) { let from = made.get(); eventually("writes go on", fn() => made.get() >= from + n || failed.get() > 0) }
+    go(20)
+    disturb(c)
+    go(40)
+    stop.set(1)
+    for (t in threads) { t.join() }
+    assertEq(failed.get(), 0)
+    assertEq(k.countDocuments(), made.get() + 1)
+    assertEq(k.findById("sum").getInt("n"), made.get())
+    c.close()
+}
+
+test "set of three: the primary steps down while writes go on" {
+    if (!three()) { return }
+    writing("stepdown", fn(c: MongoClient) {
+        let was = known(c, "primary")[0]
+        try { c.database("admin").runCommand(bson("replSetStepDown", 5, "secondaryCatchUpPeriodSecs", 4, "force", false)) } catch (e: MongoError) { assert(e.isNetwork(), e.message()) }
+        eventually("another primary", fn() => !known(c, "primary").isEmpty() && known(c, "primary")[0] != was)
+    })
+    settled()
+}
+
+test "set of three: the primary crashes while writes go on, and comes back" {
+    if (!three()) { return }
+    let gone = ""
+    writing("crash", fn(c: MongoClient) {
+        let was = known(c, "primary")[0]
+        gone = nameOf(was)
+        Servers.crash(gone)
+        eventually("another primary", fn() => !known(c, "primary").isEmpty() && known(c, "primary")[0] != was)
+        // A transaction finds it too.
+        let s = c.startSession()
+        s.withTransaction(fn() { c.database().collection("crash_tx").updateOne(bson("_id", 1), bson("$set", bson("n", 1)), upsert: true, session: s) })
+        s.close()
+    })
+    Servers.run(gone, setArgs())
+    settled()
+    let c = MongoClient.open(uri(gone))
+    eventually("all known", fn() => known(c, "secondary").size() == 2)
+    c.close()
+}
+
+test "two mongos: transactions stay with one, and writes go to the other when it is gone" {
+    if (!Servers.has("mongod") || !Servers.has("mongos")) { return }
+    replica("config", ["--configsvr"])
+    replica("shard", ["--shardsvr"])
+    for (m in ["mongos1", "mongos2"]) { Servers.start(m, ["--configdb", "config/127.0.0.1:${Servers.ports.get("config")}", "--setParameter", "enableTestCommands=1"]) }
+    let both = "mongodb://127.0.0.1:${Servers.ports.get("mongos1")},127.0.0.1:${Servers.ports.get("mongos2")}/shop"
+    let c = MongoClient.open(both)
+    c.database("admin").runCommand(bson("addShard", "shard/127.0.0.1:${Servers.ports.get("shard")}"))
+    let k = c.database().collection("sharded")
+    k.insertOne(bson("_id", 1, "n", 0))
+    assertEq(known(c, "mongos").size(), 1)
+    let s = c.startSession()
+    let add = fn() { k.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)), session: s); assertEq(k.find(session: s).toArray().size(), 1) }
+    s.withTransaction(add)
+    s.startTransaction()
+    add()
+    s.abortTransaction()
+    // The commit's answer is lost: it is asked for again, there or at the other one.
+    s.startTransaction()
+    add()
+    failing(c, 1, ["commitTransaction"], cut())
+    s.commitTransaction()
+    failing(c, 1, ["update"], cut())
+    k.updateOne(bson("_id", 1), bson("$inc", bson("n", 1)))
+    assertEq(k.findById(1).getInt("n"), 3 as long)
+    assertEq(k.withReadPreference(new ReadPreference("secondaryPreferred")).countDocuments(), 1 as long)
+    // One is gone, in the middle of a transaction.
+    let runs = 0
+    s.withTransaction(fn() {
+        runs += 1
+        add()
+        if (runs == 1) { Servers.crash("mongos1"); add() }
+    })
+    assertEq("${runs} ${k.findById(1).getInt("n")}", "2 4")
+    k.insertOne(bson("_id", 2))
+    assertEq(known(c, "mongos").size(), 1)
+    s.close()
+    c.close()
+}
+
+// The state of a set, without servers.
+fn say(kind: string, me: string, rest: BsonDocument = null, wire: int = 25) -> MongoHello {
+    let d = bson("setName", "s", "me", me, "hosts", bsonArray("a:1", "b:1", "c:1"), "maxWireVersion", wire)
+    if (kind != "") { d.set(kind, true) }
+    if (rest != null) { d.setAll(rest) }
+    return new MongoHello(d)
+}
+fn servers(seeds: Array<string>) -> MongoServers {
+    let v = new MongoServers(seeds.mapTo(fn(s: string) => MongoOptions.__hostOf(s)), 5)
+    v.following = true
+    v.setName = "s"
+    return v
+}
+test "what hellos say of a set" {
+    let v = servers(["alias:1"])
+    v.learn(v.all[0], say("secondary", "b:1"), 1.0, 0)
+    assertEq(v.toString(), "a:1 is unknown; b:1 is unknown; c:1 is unknown")       // (known by its own name now)
+    v.learn(v.find("b:1"), say("secondary", "b:1"), 1.0, 0)
+    assert(v.pick(null, 0, 10000, 15) == null)
+    v.learn(v.find("a:1"), say("isWritablePrimary", "a:1", bson("setVersion", 2, "electionId", ObjectId.parse("7fffffff0000000000000002"))), 1.0, 0)
+    assertEq(v.pick(null, 0, 10000, 15).address, "a:1")
+    // Two that say so: the one elected later is it.
+    v.learn(v.find("c:1"), say("isWritablePrimary", "c:1", bson("setVersion", 2, "electionId", ObjectId.parse("7fffffff0000000000000003"))), 1.0, 0)
+    assertEq(v.pick(null, 0, 10000, 15).address, "c:1")
+    assert(v.find("a:1").kind == MongoServerKind.Unknown)
+    v.learn(v.find("a:1"), say("isWritablePrimary", "a:1", bson("setVersion", 9, "electionId", ObjectId.parse("7fffffff0000000000000002"))), 1.0, 0)
+    assertEq(v.pick(null, 0, 10000, 15).address, "c:1")
+    // Older servers go by the configuration's version first.
+    let w = servers(["a:1", "c:1"])
+    w.learn(w.all[0], say("isWritablePrimary", "a:1", bson("setVersion", 2, "electionId", ObjectId.parse("7fffffff0000000000000002")), 13), 1.0, 0)
+    w.learn(w.find("c:1"), say("isWritablePrimary", "c:1", bson("setVersion", 1, "electionId", ObjectId.parse("7fffffff0000000000000003")), 13), 1.0, 0)
+    assertEq(w.primary().address, "a:1")
+    // Members that left, and servers that never were any.
+    let s = v.find("b:1")
+    v.learn(v.find("c:1"), new MongoHello(bson("setName", "s", "me", "c:1", "isWritablePrimary", true, "hosts", bsonArray("c:1", "D:1"), "arbiters", bsonArray("e:1"), "maxWireVersion", 25,
+        "setVersion", 3, "electionId", ObjectId.parse("7fffffff0000000000000003"))), 1.0, 0)
+    assertEq(v.toString(), "c:1 is primary; d:1 is unknown; e:1 is unknown")
+    assert(s.gone)
+    v.learn(v.find("d:1"), new MongoHello(bson("setName", "other", "secondary", true, "maxWireVersion", 25)), 1.0, 0)
+    v.learn(v.find("e:1"), new MongoHello(bson("ok", 1, "maxWireVersion", 25)), 1.0, 0)
+    assertEq(v.all.size(), 1)
+    v.lost(v.find("c:1"), "it is down")
+    assertEq(v.toString(), "c:1 is unknown (it is down)")
+    // Speed, tags and staleness.
+    let t = servers(["a:1", "b:1", "c:1"])
+    let wrote = fn(sec: int) -> BsonDocument { return bson("lastWrite", bson("lastWriteDate", DateTime.fromUnix(1000 + sec, 0)), "tags", bson("at", "${sec}")) }
+    t.learn(t.find("a:1"), say("isWritablePrimary", "a:1", wrote(200)), 1.0, 1200000)
+    t.learn(t.find("b:1"), say("secondary", "b:1", wrote(150)), 5.0, 1200000)
+    t.learn(t.find("c:1"), say("secondary", "c:1", wrote(50)), 50.0, 1200000)
+    let picks = fn(p: ReadPreference) -> string {
+        let out = new Array<string>()
+        for (i in 0..6) { let x = t.pick(p, i, 10000, 15); let a = x == null ? "none" : x.address; if (!out.contains(a)) { out.push(a) } }
+        return Str.join(out.sorted(fn(a: string, b: string) => Str.compare(a, b)), " ")
+    }
+    assertEq(picks(new ReadPreference("nearest")), "a:1 b:1")
+    assertEq(picks(new ReadPreference("secondary")), "b:1")
+    assertEq(picks(new ReadPreference("secondary", [bson("at", "50")])), "c:1")
+    assertEq(picks(new ReadPreference("secondary", [bson("at", "50")], 100)), "none")
+    assertEq(picks(new ReadPreference("secondaryPreferred", [bson("at", "51")])), "a:1")
+    assertEq(picks(new ReadPreference("secondary", [bson("at", "51"), new BsonDocument()])), "b:1")
+    t.lost(t.find("a:1"), "")
+    assertEq(picks(new ReadPreference("secondary", null, 90)), "b:1")
+    assertEq(picks(new ReadPreference("primary")), "none")
+    assertEq(picks(new ReadPreference("primaryPreferred")), "b:1")
+}
+
+// ── mongodb+srv:// ───────────────────────────────────────────────────────────
+
+// A name server on 127.0.0.1 that knows `srv` ("name": ["host:port", ...]) and `txt`; what it does not know is not there.
+class FakeDns {
+    public resolver: DnsResolver
+    private u: UdpSocket
+    private t: Thread
+    constructor(srv: HashMap<string, Array<string>>, txt: HashMap<string, Array<string>>) {
+        let u = UdpSocket.bind("127.0.0.1", 0)
+        self.u = u
+        self.resolver = new DnsResolver(["127.0.0.1:${u.port()}"]).timeoutMs(2000)
+        self.t = Thread.spawn(fn() {
+            while (true) {
+                let p = u.receive()
+                let q = p.data
+                if (q.size() < 12) { return }       // (stop() sends that)
+                let at = 12
+                let labels = new Array<string>()
+                while (q[at] != 0) { labels.push(q.slice(at + 1, at + 1 + q[at]).toString()); at += 1 + q[at] }
+                let type = q.readUint(at + 1, 2)
+                let name = Str.join(labels, ".")
+                let records = new Array<Bytes>()
+                if (type == 33 as long && srv.containsKey(name)) {
+                    for (h in srv.get(name)) {
+                        let c = Str.lastIndexOf(h, ":")
+                        let b = new Bytes().appendUint(0, 2).appendUint(0, 2).appendUint(Format.toInt(h[c + 1..]) as long, 2)
+                        for (l in Str.split(h[..c], ".")) { b.appendByte(l.length as byte).appendString(l) }
+                        records.push(b.appendByte(0))
+                    }
+                }
+                if (type == 16 as long && txt.containsKey(name)) {
+                    for (x in txt.get(name)) { let b = new Bytes(); for (part in Str.split(x, "|")) { b.appendByte(part.length as byte).appendString(part) } records.push(b) }
+                }
+                let a = q.slice(0, 2).appendUint(33152, 2).appendUint(1, 2).appendUint(records.size(), 2).appendUint(0, 4).append(q.slice(12, at + 5))
+                for (r in records) { a.appendUint(49164, 2).appendUint(type, 2).appendUint(1, 2).appendUint(60, 4).appendUint(r.size(), 2).append(r) }
+                u.sendBytesTo(p.host(), p.port(), a)
+            }
+        })
+    }
+    fn stop() { self.u.sendTo("127.0.0.1", self.u.port(), "bye"); self.t.join(); self.u.close() }
+}
+test "mongodb+srv URIs" {
+    let o = MongoOptions.parse("mongodb+srv://u:p%40@Cluster.Example.com./shop?w=majority")
+    assertEq("${o.srvHost} ${o.tls} ${o.hosts.size()} ${o.user} ${o.password} ${o.database}", "cluster.example.com true 0 u p@ shop")
+    assertEq(MongoOptions.parse("mongodb+srv://a.b.c/?tls=false").tls, false)
+    for (bad in ["mongodb+srv://", "mongodb+srv://a.b.c:27017", "mongodb+srv://a.b.c,d.e.f", "mongodb+srv://a..c", "mongodb+srv://a.b.c/?directConnection=true",
+                 "mongodb+srv://a.b.c/?srvMaxHosts=-1", "mongodb+srv://a.b.c/?srvMaxHosts=1&replicaSet=x", "mongodb://a.b.c/?srvMaxHosts=1", "mongodb://a.b.c/?srvServiceName=x"]) {
+        assert(refused(fn() { MongoOptions.parse(bad) }) != "", bad)
+    }
+    assert(!Str.contains(refused(fn() { MongoOptions.parse("mongodb+srv://u:hunter2:x/y@a.b.c") }), "hunter2"))
+    let srv = new HashMap<string, Array<string>>()
+    let txt = new HashMap<string, Array<string>>()
+    let add = fn(name: string, hosts: Array<string>, texts: Array<string>) { srv.put("_mongodb._tcp." + name, hosts); if (!texts.isEmpty()) { txt.put(name, texts) } }
+    add("good.example.com", ["db1.example.com:27017", "DB2.sub.example.com:27018"], ["authSource=who|&replicaSet=rs"])
+    add("outside.example.com", ["db1.example.com:1", "db.evil.com:1"], [])
+    add("alike.example.com", ["db.notexample.com:1"], [])
+    add("bare.example.com", ["example.com:1"], [])
+    add("two.com", ["db.two.com:1"], [])
+    add("twobad.com", ["twobad.com:1"], [])
+    add("twosame.com", ["other.com:1"], [])
+    add("manytxt.example.com", ["db1.example.com:1"], ["authSource=a", "authSource=b"])
+    add("badtxt.example.com", ["db1.example.com:1"], ["authSource=a&w=0"])
+    add("emptytxt.example.com", ["db1.example.com:1"], ["authSource"])
+    add("lb.example.com", ["db1.example.com:1"], ["loadBalanced=true"])
+    add("noport.example.com", ["db1.example.com:0"], [])
+    add("many.example.com", ["a.example.com:1", "b.example.com:1", "c.example.com:1", "d.example.com:1"], [])
+    srv.put("_shop._tcp.good.example.com", ["shop.example.com:5"])
+    let port = Servers.has("mongod") ? Servers.start("plain", []) : 1
+    add("here.localhost", ["db.here.localhost:${port}"], [])
+    let dns = new FakeDns(srv, txt)
+    let ask = fn(uri: string) -> MongoOptions { let o = MongoOptions.parse(uri); o.dns = dns.resolver; o.resolve(); return o }
+    let hosts = fn(o: MongoOptions) -> string { return Str.join(o.hosts.mapTo(fn(h: MongoHost) => h.toString()), " ") }
+    o = ask("mongodb+srv://good.example.com/x")
+    assertEq(hosts(o) + " ${o.authSource} ${o.replicaSet} ${o.tls}", "db1.example.com:27017 db2.sub.example.com:27018 who rs true")
+    o = ask("mongodb+srv://good.example.com/x?authSource=mine&replicaSet=own")     // (the URI's go first)
+    assertEq("${o.authSource} ${o.replicaSet}", "mine own")
+    assertEq(hosts(ask("mongodb+srv://good.example.com/?srvServiceName=shop")), "shop.example.com:5")
+    assertEq(hosts(ask("mongodb+srv://two.com")), "db.two.com:1")
+    let seen = new HashSet<string>()
+    for (_i in 0..60) { let m = ask("mongodb+srv://many.example.com/?srvMaxHosts=2"); assertEq(m.hosts.size(), 2); for (h in m.hosts) { seen.add(h.host) } }
+    assertEq(seen.size(), 4)
+    assertEq(ask("mongodb+srv://many.example.com/?srvMaxHosts=9").hosts.size(), 4)
+    for ((name, why) in [("outside.example.com", "db.evil.com"), ("alike.example.com", "not in its domain"), ("bare.example.com", "not in its domain"), ("twobad.com", "not in its domain"),
+                         ("twosame.com", "not in its domain"), ("manytxt.example.com", "2 TXT records"), ("badtxt.example.com", "other than authSource"), ("emptytxt.example.com", "without a value"),
+                         ("lb.example.com", "not supported"), ("noport.example.com", "without a port"), ("nothing.example.com", "DNS has no servers"),
+                         ("good.example.com/?srvMaxHosts=1", "replica set")]) {
+        let m = refused(fn() { ask("mongodb+srv://" + name) })
+        assert(Str.contains(m, why), name + ": " + m)
+    }
+    // All the way to a server, where names under localhost are this machine.
+    let local = false
+    try { local = !Net.resolve("db.here.localhost").isEmpty() } catch (e: Exception) { print("(db.here.localhost does not resolve here)") }
+    if (port != 1 && local) {
+        let p = MongoOptions.parse("mongodb+srv://here.localhost/shop?tls=false")
+        p.dns = dns.resolver
+        let c = MongoClient.connect(p)
+        assert(c.ping() && c.servers().containsKey("db.here.localhost:${port}"))
+        c.close()
+    }
+    dns.stop()
+    let silent = MongoOptions.parse("mongodb+srv://a.b.c")
+    silent.dns = new DnsResolver(["127.0.0.1:${Net.freePort()}"]).timeoutMs(200).attempts(1)
+    assertEq(mongoError(fn() { MongoClient.connect(silent) }).codeName, "HostUnreachable")
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+test "findOneAndUpdate, findOneAndReplace, findOneAndDelete" {
+    let c = fresh("fam")
+    if (c == null) { return }
+    c.insertMany([bson("_id", 1, "n", 1, "t", "a"), bson("_id", 2, "n", 2, "t", "a"), bson("_id", 3, "n", 3, "l", bsonArray(1, 9))])
+    assertEq(c.findOneAndUpdate(bson("t", "a"), bson("$inc", bson("n", 10)), sort: bson("_id", -1)).toString(), "{\"_id\":2,\"n\":2,\"t\":\"a\"}")
+    assertEq(c.findOneAndUpdate(bson("_id", 2), bson("$inc", bson("n", 10)), returnNew: true, projection: bson("n", 1, "_id", 0)).toString(), "{\"n\":22}")
+    assertEq(c.findOneAndUpdate(bson("_id", 2), [bson("$set", bson("n", bson("$add", ["$n", 1])))], returnNew: true).getInt("n"), 23 as long)
+    assert(c.findOneAndUpdate(bson("_id", 9), bson("$set", bson("n", 1))) == null)
+    assert(c.findOneAndUpdate(bson("_id", 9), bson("$set", bson("n", 1)), upsert: true) == null)
+    assertEq(c.findOneAndUpdate(bson("_id", 10), bson("$set", bson("n", 1)), upsert: true, returnNew: true).toString(), "{\"_id\":10,\"n\":1}")
+    assertEq(c.findOneAndUpdate(bson("_id", 3), bson("$set", bson("l.$[big]", 0)), returnNew: true, options: bson("arrayFilters", bsonArray(bson("big", bson("$gt", 4))))).path("l.1") as long, 0 as long)
+    assertEq(c.findOneAndReplace(bson("_id", 1), bson("x", 1)).getInt("n"), 1 as long)
+    assertEq(c.findOneAndReplace(bson("_id", 1), bson("x", 2), returnNew: true).toString(), "{\"_id\":1,\"x\":2}")
+    assertEq(c.findOneAndDelete(bson("_id", bson("$gt", 0)), sort: bson("_id", -1)).getInt("_id"), 10 as long)
+    assert(c.findOneAndDelete(bson("_id", 10)) == null)
+    assertEq(c.countDocuments(), 4 as long)
+    assert(Str.contains(refused(fn() { c.findOneAndUpdate(null, bson("n", 1)) }), "operators"))
+    assert(Str.contains(refused(fn() { c.findOneAndReplace(null, bson("$set", bson("n", 1))) }), "findOneAndReplace takes a whole document"))
+    c.createIndex(bson("u", 1), unique: true, options: bson("sparse", true))
+    c.insertOne(bson("_id", 20, "u", 1))
+    assert(mongoError(fn() { c.findOneAndUpdate(bson("_id", 1), bson("$set", bson("u", 1))) }).isDuplicateKey())
+}
+
+test "bulkWrite: mixed, ordered or not, and in batches" {
+    let c = fresh("bulk")
+    if (c == null) { return }
+    let r = c.bulkWrite([MongoWrite.insertOne(bson("_id", 1, "n", 1)), MongoWrite.insertOne(bson("n", 2)), MongoWrite.updateOne(bson("_id", 1), bson("$inc", bson("n", 1))),
+                         MongoWrite.updateOne(bson("_id", "up"), bson("$set", bson("n", 5)), upsert: true), MongoWrite.updateMany(null, bson("$set", bson("all", true))),
+                         MongoWrite.replaceOne(bson("_id", 1), bson("n", 9)), MongoWrite.deleteOne(bson("_id", "up")), MongoWrite.insertOne(bson("_id", "last"))])
+    assertEq(r.toString(), "inserted 3, matched 5, modified 5, deleted 1, upserted 1")
+    assertEq("${r.insertedIds.get(0)} ${r.insertedIds.get(1) is ObjectId} ${r.insertedIds.get(7)} ${r.insertedIds.size()} ${r.upsertedIds.get(3)} ${r.upsertedIds.size()}", "1 true last 3 up 1")
+    assert(c.findById(r.insertedIds.get(1)).getInt("n") == 2 as long)
+    assertEq(c.bulkWrite(new Array<MongoWrite>()).toString(), "inserted 0, matched 0, modified 0, deleted 0, upserted 0")
+    // Ordered, the first that fails ends it.
+    let bad: Array<MongoWrite> = [MongoWrite.insertOne(bson("_id", 10)), MongoWrite.deleteOne(bson("_id", "last")), MongoWrite.insertOne(bson("_id", 11)), MongoWrite.insertOne(bson("_id", 1)), MongoWrite.insertOne(bson("_id", 12)),
+               MongoWrite.updateOne(bson("_id", 1), bson("$set", bson("_id", 2))), MongoWrite.deleteMany(bson("_id", 10))]
+    let e = mongoError(fn() { c.bulkWrite(bad) })
+    assertEq("${e.writeErrors.size()} ${e.writeErrors[0].index} ${e.isDuplicateKey()} ${e.bulk} ${e.inserted}", "1 3 true inserted 2, matched 0, modified 0, deleted 1, upserted 0 2")
+    // Not ordered, the others go on, and the errors keep their places.
+    c.deleteMany(bson("_id", bson("$gte", 10)))
+    c.insertOne(bson("_id", "last"))
+    e = mongoError(fn() { c.bulkWrite(bad, ordered: false) })
+    assertEq(Str.join(e.writeErrors.mapTo(fn(w: MongoWriteError) => "${w.index}:${w.code}"), " ") + " ${e.bulk}", "3:11000 5:66 inserted 3, matched 0, modified 0, deleted 2, upserted 0")
+    // In batches, here of 3: a server that notes them, and refuses the last of each batch.
+    let noted = new Channel<string>(100)
+    let f = new Fake(fn(n: int, id: int, b: BsonDocument) -> Bytes {
+        if (n == 0) { return message(id, hello().set("maxWriteBatchSize", 3).toBytes()) }
+        noted.send(b.keys()[0])
+        return message(id, bson("ok", 1, "n", 2, "nModified", 1, "writeErrors", bsonArray(bson("index", 2, "code", 11000, "errmsg", "no")), "upserted", b.has("update") ? bsonArray(bson("index", 0, "_id", "u")) : bsonArray()).toBytes())
+    })
+    let m = MongoClient.open(f.uri())
+    let many = new Array<MongoWrite>()
+    for (i in 0..12) { many.push(i % 2 == 0 ? MongoWrite.insertOne(bson("_id", i)) : MongoWrite.updateOne(bson("_id", i), bson("$set", bson("n", 1)))) }
+    e = mongoError(fn() { m.database("x").collection("y").bulkWrite(many, ordered: false) })
+    noted.close()
+    let commands = new Array<string>()
+    while (noted.hasNext()) { commands.push(noted.receive()) }
+    assertEq(Str.join(commands, " "), "insert insert update update")
+    assertEq(Str.join(e.writeErrors.mapTo(fn(w: MongoWriteError) => "${w.index}"), " ") + " ${e.bulk}", "4 10 5 11 inserted 4, matched 2, modified 2, deleted 0, upserted 2")
+    assertEq("${e.bulk.upsertedIds.get(1)} ${e.bulk.upsertedIds.get(7)}", "u u")
+    m.close()
+    f.stop()
+    // Not acknowledged; too large; nothing.
+    assertEq(c.withWriteConcern(new WriteConcern(0)).bulkWrite([MongoWrite.insertOne(bson("_id", "q"))]).inserted, -1 as long)
+    let big = new Bytes()
+    big.append(pattern(16777216))
+    assertEq(mongoError(fn() { c.bulkWrite([MongoWrite.insertOne(bson("b", big))]) }).code, 10334)
+    assert(refused(fn() { c.bulkWrite([MongoWrite.insertOne(bson("a", 1)), null]) }) != "" && refused(fn() { MongoWrite.insertOne(null) }) != "")
+    assert(Str.contains(refused(fn() { MongoWrite.updateOne(null, bson("a", 1)) }), "operators") && Str.contains(refused(fn() { MongoWrite.replaceOne(null, bson("$set", 1)) }), "whole"))
+}
+
+test "contexts: deadlines and cancelling" {
+    let c = fresh("ctx")
+    if (c == null) { return }
+    c.insertMany([bson("_id", 1), bson("_id", 2), bson("_id", 3)])
+    let ended = fn(f: fn()) -> string { try { f() } catch (e: TimeoutError) { return "late" } catch (e: CancelledError) { return "cancelled: " + e.message() } catch (e: Exception) { return e.kind() + " " + e.message() } return "" }
+    let slow = bson("$where", "sleep(200) || true")
+    let k = c.within(Context.withTimeout(20000))
+    assertEq("${k.countDocuments()} ${k.find(batchSize: 1).toArray().size()} ${k.updateMany(null, bson("$set", bson("a", 1))).modified} ${k.insertMany([bson("_id", 4)]).size()} ${k.deleteOne(bson("_id", 4))}", "3 3 3 1 1")
+    let from = Time.monotonicMs()
+    assertEq(ended(fn() { c.within(Context.withTimeout(100)).find(slow).toArray() }), "late")
+    assert(Time.monotonicMs() - from < 550, "${Time.monotonicMs() - from} ms")
+    // The shorter of two limits holds, and says which it was.
+    assertEq(mongoError(fn() { c.within(Context.withTimeout(20000)).find(slow, maxTimeMs: 50) }).codeName, "MaxTimeMSExpired")
+    assertEq(ended(fn() { c.within(Context.withTimeout(50)).find(slow, maxTimeMs: 20000) }), "late")
+    // One that has ended runs nothing.
+    let over = Context.withCancel()
+    over.cancel("enough")
+    assertEq(ended(fn() { c.within(over).insertOne(bson("_id", 9)) }), "cancelled: enough")
+    assert(c.findById(9) == null)
+    // Cancelled from another thread, while the answer is waited for.
+    let ctx = Context.withCancel()
+    let t = Thread.spawn(fn() { Thread.sleepMs(100); ctx.cancel("changed my mind") })
+    from = Time.monotonicMs()
+    assertEq(ended(fn() { c.client.database().within(ctx).collection("ctx").find(slow).toArray() }), "cancelled: changed my mind")
+    assert(Time.monotonicMs() - from < 550, "${Time.monotonicMs() - from} ms")
+    t.join()
+    // A cursor's later batches too.
+    let short = Context.withTimeout(400)
+    let cur = c.within(short).find(batchSize: 1)
+    cur.next()
+    short.cancel()
+    assert(Str.startsWith(ended(fn() { cur.next() }), "cancelled"))
+    // The wait for a connection, and for a server that says nothing.
+    let one = MongoClient.open(uri("plain", "?maxPoolSize=1"))
+    one.__with(fn(_c: MongoConnection) { assertEq(ended(fn() { one.database().within(Context.withTimeout(50)).collection("ctx").findOne() }), "late") })
+    assertEq(one.database().collection("ctx").countDocuments(), 3 as long)
+    one.close()
+    let mute = new Fake(fn(n: int, id: int, _b: BsonDocument) -> Bytes { if (n > 0) { Thread.sleepMs(300) } return message(id, hello().toBytes()) })
+    let m = MongoClient.open(mute.uri())
+    from = Time.monotonicMs()
+    assertEq(ended(fn() { m.database("x").within(Context.withTimeout(50)).runCommand(bson("ping", 1)) }), "late")
+    assert(Time.monotonicMs() - from < 250, "${Time.monotonicMs() - from} ms")
+    m.close()
+    mute.stop()
+    assert(c.client.ping())
+}
+
+test "inside a span, commands are client spans" {
+    let c = fresh("spans")
+    if (c == null) { return }
+    let mem = new MemorySpanExporter()
+    let tr = Tracer.global().setExporter(mem)
+    c.insertOne(bson("_id", 0))                     // no span is current: nothing recorded
+    tr.span("report", fn(_s: Span) {
+        c.insertMany([bson("_id", 1, "secret", "hunter2"), bson("_id", 2)])
+        for (_d in c.find(batchSize: 2)) { }
+        c.updateOne(bson("_id", 1), bson("$set", bson("a", 1)))
+        try { c.insertOne(bson("_id", 1)) } catch (e: MongoError) { assert(e.isDuplicateKey()) }
+        c.client.ping()
+    })
+    tr.flush()
+    let spans = mem.taken()
+    let names = new Array<string>()
+    for (s in spans) { names.push("${s.kind}:${s.name}") }
+    assertEq(Str.join(names, ", "), "client:insert spans, client:find spans, client:getMore spans, client:update spans, client:insert spans, client:ping, internal:report")
+    assertEq(spans[0].parentId, spans[6].spanId)
+    let a = fn(i: int, k: string) -> string { return spans[i].attribute(k) }
+    assertEq(a(0, "db.system.name") + " " + a(0, "db.namespace") + " " + a(0, "db.collection.name") + " " + a(0, "db.operation.name") + " " + a(0, "db.operation.batch.size"), "mongodb shop spans insert 2")
+    assertEq(a(0, "server.address") + ":" + a(0, "server.port"), "127.0.0.1:${Servers.ports.get("plain")}")
+    assertEq(a(1, "db.response.returned_rows") + " " + a(2, "db.response.returned_rows"), "2 1")
+    assertEq("${spans[4].statusCode} " + a(4, "db.response.status_code"), "2 11000")
+    for (s in spans) { for (i in 0..s.attributeCount()) { assert(!Str.contains(s.attributeValue(i), "hunter2")) } }
+    tr.setExporter(null)
+}
+
+// ── servers that lie ─────────────────────────────────────────────────────────
+
+fn message(to: int, body: Bytes, op: int = 2013, flags: int = 0, length: int = -1) -> Bytes {
+    let n = 21 + body.size()
+    return new Bytes().appendUintLE((length == -1 ? n : length) as long & 4294967295, 4).appendUintLE(77, 4).appendUintLE(to as long & 4294967295, 4).appendUintLE(op, 4)
+                      .appendUintLE(flags as long & 4294967295, 4).appendByte(0).append(body)
+}
+fn hello() -> BsonDocument { return bson("isWritablePrimary", true, "maxBsonObjectSize", 16777216, "maxMessageSizeBytes", 48000000, "maxWriteBatchSize", 100000, "maxWireVersion", 25, "ok", 1.0) }
+
+// A server that answers message k (from 0) of each connection with replies(k, its id, its body), and hangs up at null.
+class Fake {
+    public port: int
+    private l: TcpListener
+    private t: Thread
+    private over: AtomicInt = new AtomicInt(0)
+    public accepted: AtomicInt = new AtomicInt(0)
+    constructor(replies: fn(int, int, BsonDocument) -> Bytes) {
+        let l = TcpListener.bind("127.0.0.1", 0)
+        self.l = l
+        self.port = l.port()
+        let over = self.over
+        let accepted = self.accepted
+        self.t = Thread.spawn(fn() {
+            while (true) {
+                let s = l.accept()
+                if (over.get() == 1) { s.close(); return }
+                accepted.increment()
+                try {
+                    s.setTimeoutMs(5000)
+                    let k = 0
+                    while (true) {
+                        let h = s.readExactly(16)
+                        let id = Fake.int32(h, 0 + 4)
+                        let rest = s.readExactly(Fake.int32(h, 0) - 16)
+                        let r = replies(k, id, Bson.decode(rest.slice(5, 5 + Fake.int32(rest, 5))))
+                        if (r == null) { break }
+                        s.writeBytes(r)
+                        k += 1
+                    }
+                } catch (e: IOError) { }      // (the client hung up, as it should on nonsense)
+                s.close()
+            }
+        })
+    }
+    static fn int32(b: Bytes, at: int) -> int { return b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24 }
+    fn uri(rest: string = "/") -> string { return "mongodb://127.0.0.1:${self.port}" + rest }
+    fn stop() {
+        self.over.set(1)
+        TcpStream.connect("127.0.0.1", self.port).close()
+        self.t.join()
+        self.l.close()
+    }
+}
+// What a client makes of `answer` to its first command after the handshake.
+fn told(answer: fn(int) -> Bytes) -> MongoError {
+    let f = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return k == 0 ? message(id, hello().toBytes()) : k == 1 ? answer(id) : null })
+    let c = MongoClient.open(f.uri("/?socketTimeoutMS=3000"))
+    let e = mongoError(fn() { c.database("x").runCommand(bson("ping", 1)) })
+    assertEq(c.idleCount(), 0)                     // (the connection is not used again)
+    c.close()
+    f.stop()
+    return e
+}
+
+test "answers that are not right close the connection, with an error" {
+    let ok = bson("ok", 1.0).toBytes()
+    let bad = fn(why: string, f: fn(int) -> Bytes) {
+        let e = told(f)
+        assert(e != null, why)
+        assertEq("${e.code} ${e.codeName} ${e.isNetwork()}", "17 ProtocolError true", why)
+        assert(Str.contains(e.message(), why), why + ": " + e.message())
+    }
+    bad("a message of 5 bytes", fn(id: int) -> Bytes { return message(id, ok, length: 5) })
+    bad("a message of 0 bytes", fn(id: int) -> Bytes { return message(id, ok, length: 0) })
+    bad("a message of -2 bytes", fn(id: int) -> Bytes { return message(id, ok, length: -2) })
+    bad("a message of 2147483647 bytes", fn(id: int) -> Bytes { return message(id, ok, length: 2147483647) })
+    bad("a message of 48000001 bytes", fn(id: int) -> Bytes { return message(id, ok, length: 48000001) })
+    bad("bytes after the answer", fn(id: int) -> Bytes { return message(id, ok).append(ok) })
+    bad("an answer to message", fn(id: int) -> Bytes { return message(id + 1, ok) })
+    bad("an answer to message 0", fn(_id: int) -> Bytes { return message(0, ok) })
+    bad("a message of kind 1,", fn(id: int) -> Bytes { return message(id, ok, op: 1) })
+    bad("flags 2", fn(id: int) -> Bytes { return message(id, ok, flags: 2) })
+    bad("flags 128", fn(id: int) -> Bytes { return message(id, ok, flags: 128) })
+    bad("a wrong checksum", fn(id: int) -> Bytes { return message(id, ok, flags: 1, length: 25 + ok.size()).append(Bytes.fromHex("01020304")) })
+    bad("a section of kind 1", fn(id: int) -> Bytes { let m = message(id, ok); m[20] = 1; return m })
+    bad("BSON: bytes after the document", fn(id: int) -> Bytes { return message(id, ok.copy().appendByte(0)) })
+    bad("BSON: a document with a bad length", fn(id: int) -> Bytes { let m = message(id, ok); m[21] = 200; return m })
+    bad("BSON: a field of an unknown type", fn(id: int) -> Bytes { let m = message(id, ok); m[25] = 99; return m })
+    bad("BSON: a NUL inside a string", fn(id: int) -> Bytes { return message(id, wrap("02610003000000610000")) })
+    // A length that is allowed but never comes, and an end in the middle.
+    for (cut in [0, 1, 15, 16, 20, 30]) {
+        let half = new HalfServer(cut)
+        let c = MongoClient.open(half.uri())
+        let e = mongoError(fn() { c.database("x").runCommand(bson("ping", 1)) })
+        assertEq("${e.code} ${e.codeName} ${e.isNetwork()}", "9001 SocketException true", "cut at ${cut}")
+        c.close()
+        half.stop()
+    }
+    let before = Process.peakMemoryUsage()
+    let e = told(fn(id: int) -> Bytes { return message(id, ok, length: 47000000) })
+    assertEq(e.codeName, "NetworkTimeout")         // (it waits for the rest)
+    assert(Process.peakMemoryUsage() - before < 20000000, "memory was taken for a length that was only claimed")
+}
+
+// Answers the handshake, then sends only the first `cut` bytes of an answer.
+class HalfServer {
+    private l: TcpListener
+    private t: Thread
+    constructor(cut: int) {
+        let l = TcpListener.bind("127.0.0.1", 0)
+        self.l = l
+        self.t = Thread.spawn(fn() {
+            let s = l.accept()
+            for (k in 0..2) {
+                let h = s.readExactly(16)
+                s.readExactly(Fake.int32(h, 0) - 16)
+                let id = Fake.int32(h, 4)
+                if (k == 0) { s.writeBytes(message(id, hello().toBytes())) }
+                else if (cut > 0) { s.writeBytes(message(id, bson("ok", 1.0).toBytes()).slice(0, cut)) }
+            }
+            s.close()
+        })
+    }
+    fn uri() -> string { return "mongodb://127.0.0.1:${self.l.port()}/" }
+    fn stop() { self.t.join(); self.l.close() }
+}
+
+test "answers that are good BSON but not what was asked for" {
+    let ask = fn(answer: BsonDocument, f: fn(MongoCollection)) -> string {
+        let s = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return message(id, (k == 0 ? hello() : answer).toBytes()) })
+        let c = MongoClient.open(s.uri())
+        let m = refused(fn() { f(c.database("x").collection("y")) })
+        c.close()
+        s.stop()
+        return m
+    }
+    let find = fn(y: MongoCollection) { y.find().toArray() }
+    assertEq(ask(bson("ok", 1.0), find), "the server's answer to find has no cursor.firstBatch")
+    assertEq(ask(bson("ok", 1.0, "cursor", 5), find), "the server's answer to find has no cursor.firstBatch")
+    assertEq(ask(bson("ok", 1.0, "cursor", bson("firstBatch", bson("a", 1))), find), "the server's answer to find has no cursor.firstBatch")
+    assertEq(ask(bson("ok", 1.0, "cursor", bson("firstBatch", bsonArray(5), "id", 0, "ns", "x.y")), find), "the server's answer to find has something else than a document in its batch")
+    assertEq(ask(bson("nothing", 1), find), "the command failed")
+    assertEq(ask(bson("ok", 0, "errmsg", "no", "code", "text", "codeName", 5), find), "no")
+    assertEq(ask(bson("ok", 1, "writeErrors", bsonArray(5, bson())), fn(y: MongoCollection) { y.insertOne(bson("a", 1)) }), "")
+    // Cursors that go on with nothing in them end when the server says so.
+    let s = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes {
+        return message(id, (k == 0 ? hello() : bson("ok", 1, "cursor", bson(k == 1 ? "firstBatch" : "nextBatch", k == 5 ? bsonArray(bson("a", 1)) : bsonArray(), "id", new BsonLong(k < 6 ? 9 : 0), "ns", "x.y"))).toBytes()) })
+    let c = MongoClient.open(s.uri())
+    assertEq(c.database("x").collection("y").find().toArray().size(), 1)
+    c.close()
+    s.stop()
+    // Limits that are none, a version too old, and one that knows only isMaster.
+    for ((k, v) in [("maxBsonObjectSize", -1), ("maxMessageSizeBytes", 0), ("maxWireVersion", 5)]) {
+        let h = new Fake(fn(_k: int, id: int, _b: BsonDocument) -> Bytes { return message(id, hello().set(k, v).toBytes()) })
+        assert(mongoError(fn() { MongoClient.open(h.uri()) }) != null, k)
+        h.stop()
+    }
+    let old = new Fake(fn(_k: int, id: int, b: BsonDocument) -> Bytes {
+        return message(id, (b.has("hello") ? bson("ok", 0, "code", 59, "codeName", "CommandNotFound", "errmsg", "no such command") : hello()).toBytes()) })
+    MongoClient.open(old.uri()).close()
+    old.stop()
+}
+
+test "a server that does not know the password is found out" {
+    let sign = fn(first: fn(string) -> string, last: string) -> MongoError {
+        let s = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+            if (k == 0) { return message(id, hello().set("saslSupportedMechs", ["SCRAM-SHA-256"]).toBytes()) }
+            if (k == 1) {
+                let n = MongoScram.part(b.getBytes("payload").toString().slice(3, b.getBytes("payload").size()), "r")
+                return message(id, bson("ok", 1, "conversationId", 1, "done", false, "payload", Bytes.fromString(first(n))).toBytes())
+            }
+            return message(id, bson("ok", 1, "conversationId", 1, "done", true, "payload", Bytes.fromString(last)).toBytes())
+        })
+        let e = mongoError(fn() { MongoClient.open("mongodb://u:secret@127.0.0.1:${s.port}") })
+        s.stop()
+        return e
+    }
+    let good = fn(n: string) -> string { return "r=" + n + "abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" }
+    for ((first, last, why) in [(good, "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", "does not know the password itself"), (good, "", "does not know"), (good, "v=!!", "does not know"),
+            (fn(n: string) -> string { return "r=" + n + ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" }, "", "not a good one"),
+            (fn(_n: string) -> string { return "r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" }, "", "not a good one"),
+            (fn(n: string) -> string { return "r=" + n + "abc,s=??,i=4096" }, "", "not a good one"),
+            (fn(n: string) -> string { return "r=" + n + "abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1" }, "", "1 rounds"),
+            (fn(n: string) -> string { return "r=" + n + "abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=999999999" }, "", "999999999 rounds"), (fn(_n: string) -> string { return "" }, "", "not a good one")]) {
+        let e = sign(first, last)
+        assertEq(e.codeName, "AuthenticationFailed", why)
+        assert(Str.contains(e.message(), why) && !Str.contains(e.message(), "secret"), e.message())
+    }
+}
+
+test "the first host that answers, and connections that went away" {
+    let dead = Net.freePort()
+    let s = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return k < 2 ? message(id, hello().toBytes()) : null })
+    let c = MongoClient.open("mongodb://127.0.0.1:${dead},127.0.0.1:${s.port}/")
+    // It hangs up after every command: the client notices and connects anew.
+    for (_i in 0..5) {
+        assertEq(c.database("x").runCommand(bson("ping", 1)).getBool("ok"), true)
+        c.__with(fn(k: MongoConnection) { k.close() })
+    }
+    assert(s.accepted.get() >= 5 && c.opened() == s.accepted.get())
+    c.close()
+    s.stop()
+    let e = mongoError(fn() { MongoClient.open("mongodb://127.0.0.1:${dead},127.0.0.1:${dead}/?connectTimeoutMS=500") })
+    assertEq("${e.code} ${e.codeName} ${e.isNetwork()}", "6 HostUnreachable true")
+    assert(Str.startsWith(e.message(), "cannot connect to MongoDB at 127.0.0.1:${dead}: "))
+    // One that closes a connection while it lies idle.
+    let gone = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return k == 0 ? message(id, hello().toBytes()) : null })
+    let lone = MongoClient.open(gone.uri())
+    assertEq(lone.ping(), false)
+    assertEq("${lone.idleCount()} ${lone.opened()}", "0 1")
+    assertEq(lone.ping(), false)
+    assertEq(lone.opened(), 2)
+    lone.close()
+    gone.stop()
+    // And one that says nothing: the timeouts hold.
+    let mute = TcpListener.bind("127.0.0.1", 0)
+    let from = Time.monotonicMs()
+    e = mongoError(fn() { MongoClient.open("mongodb://127.0.0.1:${mute.port()}/?connectTimeoutMS=200") })
+    assertEq("${e.code} ${e.codeName}", "89 NetworkTimeout")
+    assert(Time.monotonicMs() - from < 3000)
+    mute.close()
+}
+
+// ── compression ──────────────────────────────────────────────────────────────
+
+test "snappy" {
+    let rnd = new Rng(7)
+    for (n in [0, 1, 3, 4, 5, 60, 61, 256, 257, 65535, 65536, 65537, 300000]) {
+        for (kind in 0..3) {
+            let b = new Bytes()
+            for (i in 0..n) { b.appendByte((kind == 0 ? 7 : kind == 1 ? rnd.nextInt(0, 255) : i / 100 % 50 + i % 7) as byte) }
+            let small = Snappy.compress(b)
+            assert(Snappy.decompress(small) == b, "${n} ${kind}")
+            assert(small.size() <= 32 + n + n / 6 && (kind != 0 || small.size() <= 12 + n / 20), "${n} ${kind}: ${small.size()}")
+        }
+    }
+    // The format's own ways: long literal lengths, copies that overlap themselves, offsets of four bytes.
+    assertEq(Snappy.decompress(Bytes.fromHex("0af0056162636465660106")).toString(), "abcdefabcd")
+    assertEq(Snappy.decompress(Bytes.fromHex("0800611a0100")).toString(), "aaaaaaaa")
+    assertEq(Snappy.decompress(Bytes.fromHex("080c616263640f04000000")).toString(), "abcdabcd")
+    for (bad in ["", "80", "ffffffffff01", "0500", "0100", "010061ff", "0200", "08006105", "080061050000", "08006102ff00", "010461", "01f4", "01fc01000000", "64006100", "05006112010000"]) {
+        assert(refused(fn() { Snappy.decompress(Bytes.fromHex(bad)) }) != "", bad)
+    }
+    assert(Str.contains(refused(fn() { Snappy.decompress(Snappy.compress(new Bytes().appendUint(0, 8)), 7) }), "claims"))
+    let good = Snappy.compress(Bytes.fromString(Str.repeat("some text, and some more text; ", 40)))
+    for (_i in 0..20000) {
+        let b = good.copy()
+        for (_j in 0..rnd.nextInt(1, 3)) { b[rnd.nextInt(2, b.size() - 1)] = rnd.nextInt(0, 255) as byte }
+        try { assertEq(Snappy.decompress(rnd.nextBool() ? b : b.slice(0, rnd.nextInt(0, b.size()))).size(), 1240) } catch (_e: ValueError) { continue }
+    }
+}
+
+test "messages are compressed, each way there is" {
+    if (server() == null) { return }
+    let counts = fn(c: MongoClient, name: string) -> long { return c.database("admin").runCommand(bson("serverStatus", 1)).path("network.compression." + name + ".decompressor.bytesIn") as long }
+    let docs = new Array<BsonDocument>()
+    for (i in 0..3000) { docs.push(bson("_id", i, "text", Str.repeat("word ${i} ", 50), "raw", Crypto.randomBytes(20))) }
+    for ((asked, used) in [("snappy", "snappy"), ("zlib&zlibCompressionLevel=9", "zlib"), ("zstd", "zstd"), ("lzma,zlib,zstd", "zlib"), ("zlib&zlibCompressionLevel=0", "zlib")]) {
+        if (!MongoCompressor.has(used)) { print("(no " + used + " here)"); continue }
+        let c = MongoClient.open(uri("plain", "?compressors=" + asked))
+        let before = counts(c, used)
+        let k = c.database().collection("small")
+        k.drop()
+        k.insertMany(docs)
+        assert(counts(c, used) - before > 10000 as long, asked)
+        let i = 0
+        for (d in k.find(sort: bson("_id", 1))) { assert(d == docs[i], "${i}"); i += 1 }
+        assertEq(i, 3000)
+        let big = new Bytes()
+        for (j in 0..15000000) { big.appendByte((j * 7 % 251) as byte) }
+        k.insertOne(bson("_id", "big", "b", big))
+        assert(k.findById("big").getBytes("b") == big)
+        assertEq(mongoError(fn() { k.insertOne(bson("_id", 1)) }).isDuplicateKey(), true)
+        c.close()
+    }
+    // One that has none of them in common goes without.
+    let f = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return message(id, k == 0 ? hello().set("compression", bsonArray("other")).toBytes() : bson("ok", 1).toBytes()) })
+    let c = MongoClient.open(f.uri("/?compressors=snappy"))
+    assert(c.ping())
+    c.close()
+    f.stop()
+    if (locked()) {
+        c = MongoClient.open("mongodb://root:r00t@127.0.0.1:${Servers.ports.get("auth")}/?compressors=snappy")
+        c.database("admin").runCommand(bson("createUser", "squeezed", "pwd", "x", "roles", bsonArray()))
+        c.close()
+    }
+}
+
+test "compressed answers that are not right close the connection" {
+    let pack = fn(id: int, big: Bytes, size: int, way: int, kind: int) -> Bytes {
+        let small = way == 1 ? Snappy.compress(big) : way == 2 ? Compress.deflate(big) : big
+        let b = new Bytes().appendUintLE(25 + small.size(), 4).appendUintLE(77, 4).appendUintLE(id, 4).appendUintLE(2012, 4).appendUintLE(kind, 4).appendUintLE(size as long & 4294967295, 4).appendByte(way as byte)
+        return b.append(small)
+    }
+    let body = message(0, bson("ok", 1.0).toBytes()).slice(16, 38)
+    let n = body.size()
+    let ask = fn(asked: string, answer: fn(int) -> Bytes) -> MongoError {
+        let f = new Fake(fn(k: int, id: int, _b: BsonDocument) -> Bytes { return k == 0 ? message(id, hello().set("compression", bsonArray("snappy")).toBytes()) : k == 1 ? answer(id) : null })
+        let c = MongoClient.open(f.uri("/?socketTimeoutMS=3000" + asked))
+        // (hello goes as it is, so the fake server can read all it needs to)
+        let e = mongoError(fn() { c.database("x").runCommand(bson("getnonce", 1)) })
+        c.close()
+        f.stop()
+        return e
+    }
+    let on = "&compressors=snappy"
+    for (way in 0..3) { assert(ask(on, fn(id: int) => pack(id, body, n, way, 2013)) == null, "${way}") }
+    for ((why, f) in [("of kind 2012,", fn(id: int) => pack(id, body, n, 1, 2013))]) { assert(Str.contains(ask("", f).message(), why), why) }
+    let bad = fn(why: string, f: fn(int) -> Bytes) {
+        let e = ask(on, f)
+        assert(e != null, why)
+        assertEq(e.codeName, "ProtocolError", why)
+        assert(Str.contains(e.message(), why), why + ": " + e.message())
+    }
+    bad("of kind 2004", fn(id: int) => pack(id, body, n, 1, 2004))
+    bad("of -1 bytes", fn(id: int) => pack(id, body, -1, 1, 2013))
+    bad("of 2000000000 bytes", fn(id: int) => pack(id, body, 2000000000, 1, 2013))
+    bad("claims to be", fn(id: int) => pack(id, body, n - 1, 1, 2013))
+    bad("that claims", fn(id: int) => pack(id, body, n + 1, 1, 2013))
+    bad("that claims", fn(id: int) => pack(id, body, n + 1, 2, 2013))
+    bad("in way 9", fn(id: int) => pack(id, body, n, 9, 2013))
+}
+
+// ── signing in, otherwise ────────────────────────────────────────────────────
+
+// A certificate authority, a server that knows it and wants users to sign in, and one for each of
+// two clients (one with a password on its key). False when there is no openssl to make them.
+fn certified() -> bool {
+    if (!Servers.has("mongod") || !Servers.has("openssl")) { return false }
+    let d = Servers.folder()
+    if (new File(d + "/root.pem").exists()) { return true }
+    let ssl = fn(args: string) {
+        let r = new Command("openssl").args(Str.split(args, " ")).cwd(d).run()
+        if (!r.ok()) { throw new StateError("openssl " + args + ": " + r.stderr) }
+    }
+    ssl("req -x509 -newkey rsa:2048 -nodes -keyout root.key -out root.pem -days 2 -subj /CN=root")
+    new File(d + "/names").write("subjectAltName=DNS:localhost,DNS:*.set.localhost,IP:127.0.0.1")
+    for ((name, subject) in [("host", "/O=machines/CN=localhost"), ("ada", "/O=grav/OU=people/CN=ada"), ("bob", "/O=grav/OU=people/CN=bob")]) {
+        ssl("req -newkey rsa:2048 -nodes -keyout ${name}.key -out ${name}.csr -subj ${subject}")
+        ssl("x509 -req -in ${name}.csr -CA root.pem -CAkey root.key -CAcreateserial -days 2 -extfile names -out ${name}.crt")
+        if (name == "bob") { ssl("pkcs8 -topk8 -in bob.key -passout pass:s3cret -out bob.locked") }
+        new File(d + "/${name}.pem").write(new File(d + "/${name}.crt").read() + new File(d + (name == "bob" ? "/bob.locked" : "/${name}.key")).read())
+    }
+    return true
+}
+fn tlsArgs() -> Array<string> { let d = Servers.folder(); return ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", d + "/host.pem", "--tlsCAFile", d + "/root.pem"] }
+fn signedInAs(c: MongoClient) -> string {
+    let r = c.database("admin").runCommand(bson("connectionStatus", 1))
+    return "${(r.path("authInfo.authenticatedUsers.0.user"))}@${(r.path("authInfo.authenticatedUsers.0.db"))}"
+}
+
+test "signing in: a client certificate (MONGODB-X509)" {
+    if (!certified()) { return }
+    let d = Servers.folder()
+    let args = tlsArgs()
+    for (a in ["--auth", "--setParameter", "authenticationMechanisms=MONGODB-X509,SCRAM-SHA-256"]) { args.push(a) }
+    let port = Servers.start("certs", args)
+    let base = "mongodb://localhost:${port}/shop?tls=true&tlsCAFile=" + d + "/root.pem"
+    let ada = base + "&tlsCertificateKeyFile=" + d + "/ada.pem"
+    let c = MongoClient.open(ada)                                          // (until there is a user, one on this machine may make it)
+    c.database("admin").runCommand(bson("createUser", "root", "pwd", "r00t", "roles", bsonArray("root")))
+    c.close()
+    c = MongoClient.open(Str.replace(ada, "//", "//root:r00t@") + "&authSource=admin")
+    assertEq(signedInAs(c), "root@admin")
+    for (name in ["ada", "bob"]) { c.database("$external").runCommand(bson("createUser", "CN=${name},OU=people,O=grav", "roles", bsonArray(bson("role", "readWriteAnyDatabase", "db", "admin")))) }
+    c.close()
+    c = MongoClient.open(ada + "&authMechanism=MONGODB-X509")
+    assertEq(signedInAs(c), "CN=ada,OU=people,O=grav@$external")
+    c.database().collection("x").insertOne(bson("_id", 1))
+    c.close()
+    c = MongoClient.open(Str.replace(ada, "//", "//CN%3Dada%2COU%3Dpeople%2CO%3Dgrav@") + "&authMechanism=MONGODB-X509")
+    assertEq(signedInAs(c), "CN=ada,OU=people,O=grav@$external")
+    c.close()
+    // A key with a password.
+    let bob = base + "&authMechanism=MONGODB-X509&tlsCertificateKeyFile=" + d + "/bob.pem"
+    c = MongoClient.open(bob + "&tlsCertificateKeyFilePassword=s3cret")
+    assertEq(signedInAs(c), "CN=bob,OU=people,O=grav@$external")
+    c.close()
+    for ((u, why) in [(bob, "does not open"), (bob + "&tlsCertificateKeyFilePassword=wrong", "does not open"), (base + "&tlsCertificateKeyFile=" + d + "/none.pem", "cannot read"),
+                      (base + "&tlsCertificateKeyFile=" + d + "/ada.crt", "no private key"), (base + "&tlsCertificateKeyFile=" + d + "/ada.key", "no certificate")]) {
+        let m = refused(fn() { MongoClient.open(u) })
+        assert(Str.contains(m, why) && !Str.contains(m, "wrong"), m)
+    }
+    new File(d + "/mixed.pem").write(new File(d + "/ada.crt").read() + new File(d + "/host.key").read())
+    assert(Str.contains(refused(fn() { MongoClient.open(base + "&tlsCertificateKeyFile=" + d + "/mixed.pem") }), "not the certificate's"))
+    // Someone else's name, and no certificate at all, where the server wants one.
+    assertEq(mongoError(fn() { MongoClient.open(Str.replace(ada, "//", "//CN%3Dbob%2COU%3Dpeople%2CO%3Dgrav@") + "&authMechanism=MONGODB-X509") }).code, 18)
+    assert(mongoError(fn() { MongoClient.open(base) }).isNetwork())
+    // A context of the program's own.
+    let o = MongoOptions.parse(base + "&authSource=$external")
+    o.authMechanism = "MONGODB-X509"
+    o.tlsContext = TlsContext.client().trustFile(d + "/root.pem")
+    MongoAuth.showCertificate(o.tlsContext, d + "/ada.pem")
+    c = MongoClient.connect(o)
+    assertEq(signedInAs(c), "CN=ada,OU=people,O=grav@$external")
+    c.close()
+}
+
+test "signing in: PLAIN, MONGODB-AWS and MONGODB-OIDC say what they should" {
+    let done = fn(id: int) -> Bytes { return message(id, bson("conversationId", 1, "done", true, "payload", new Bytes(), "ok", 1).toBytes()) }
+    let heard = new Array<BsonDocument>()
+    let f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes { heard.push(b); return k == 0 ? message(id, hello().toBytes()) : done(id) })
+    MongoClient.open(Str.replace(f.uri("/?authMechanism=PLAIN"), "//", "//ada:p%2Fw@")).close()
+    f.stop()
+    assertEq("${heard[1].getString("mechanism")} ${heard[1].getString("$db")} ${heard[1].getBytes("payload").toHex()}", "PLAIN $external 0061646100702f77")
+
+    // AWS: the signatures were made with another program.
+    let nonce = new Bytes()
+    for (i in 0..64) { nonce.appendByte(i as byte) }
+    let n64 = Base64.encodeBytes(nonce)
+    let names = "content-length;content-type;host;x-amz-date;"
+    assertEq(MongoAuth.__sign(new MongoAwsCredentials("AKID", "se/cret"), "sts.amazonaws.com", n64, "20260102T030405Z"),
+             "AWS4-HMAC-SHA256 Credential=AKID/20260102/us-east-1/sts/aws4_request, SignedHeaders=" + names + "x-mongodb-gs2-cb-flag;x-mongodb-server-nonce, " +
+             "Signature=5199bf2f5f7644f3d50d218d3292b725998254fcaf5b663a892b34ba16b487e1")
+    assertEq(MongoAuth.__sign(new MongoAwsCredentials("AKID", "se/cret", "tok/en=="), "sts.eu-west-1.amazonaws.com", n64, "20260102T030405Z"),
+             "AWS4-HMAC-SHA256 Credential=AKID/20260102/eu-west-1/sts/aws4_request, SignedHeaders=" + names + "x-amz-security-token;x-mongodb-gs2-cb-flag;x-mongodb-server-nonce, " +
+             "Signature=ba7a4272834cdc6fcc1b0b0885145938fa37e1befc56ec1a26decb5234e61f76")
+    assertEq("${MongoAuth.__region("sts.amazonaws.com")} ${MongoAuth.__region("a.b.c")} ${MongoAuth.__region("local")}", "us-east-1 b us-east-1")
+    for (bad in ["", "a..b", ".a", "a\nb", "a/b", Str.repeat("a", 256)]) { assert(mongoError(fn() { MongoAuth.__region(bad) }) != null, bad) }
+    // (what the server answers, and who the client says it is)
+    let aws = fn(o: MongoOptions, change: fn(BsonDocument)) -> BsonDocument {
+        let last: BsonDocument = null
+        let f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+            if (k == 0) { return message(id, hello().toBytes()) }
+            if (k == 2) { last = Bson.decode(b.getBytes("payload")); return done(id) }
+            let first = Bson.decode(b.getBytes("payload"))
+            let a = bson("s", first.getBytes("r").copy().append(Crypto.randomBytes(32)), "h", "sts.eu-west-1.amazonaws.com")
+            change(a)
+            return message(id, bson("conversationId", 1, "done", false, "payload", a.toBytes(), "ok", 1).toBytes())
+        })
+        o.authMechanism = "MONGODB-AWS"
+        o.hosts = [new MongoHost("127.0.0.1", f.port)]
+        try { MongoClient.connect(o).close() } finally { f.stop() }
+        return last
+    }
+    let same = fn(_a: BsonDocument) {}
+    let o = new MongoOptions()
+    o.user = "AKID"
+    o.password = "se/cret"
+    o.awsSessionToken = "temp"
+    let sent = aws(o, same)
+    assert(Str.startsWith(sent.getString("a"), "AWS4-HMAC-SHA256 Credential=AKID/" + sent.getString("d")[..8] + "/eu-west-1/sts/aws4_request, SignedHeaders="), sent.toString())
+    assertEq("${sent.getString("d").length} ${sent.getString("t")}", "16 temp")
+    let p = new MongoOptions()
+    let asked = 0
+    p.awsCredentials = fn() -> MongoAwsCredentials { asked += 1; return new MongoAwsCredentials("MINE", "x") }
+    sent = aws(p, same)
+    assert(Str.contains(sent.getString("a"), "=MINE/") && !sent.has("t") && asked == 1)
+    for (change in [fn(a: BsonDocument) { a.set("s", Crypto.randomBytes(64)) }, fn(a: BsonDocument) { a.set("s", a.getBytes("s").slice(0, 40)) }, fn(a: BsonDocument) { a.set("h", "evil/host") }]) {
+        assertEq(mongoError(fn() { aws(o, change) }).code, 18)
+    }
+
+    // OIDC: a token is asked for once, and again when the server takes it no more.
+    let tokens = 0
+    let good: Array<string> = ["jwt1"]                                                    // (an array, for the server's thread to see it change)
+    let expire = false
+    let again = 0
+    f = new Fake(fn(k: int, id: int, b: BsonDocument) -> Bytes {
+        if (k == 0) { return message(id, hello().toBytes()) }
+        if (b.has("saslStart")) {
+            assertEq("${b.getString("mechanism")} ${b.getString("$db")}", "MONGODB-OIDC $external")
+            return Bson.decode(b.getBytes("payload")).getString("jwt") == good[0] ? done(id) : message(id, bson("ok", 0, "code", 18, "errmsg", "no").toBytes())
+        }
+        if (expire) { expire = false; again += 1; return message(id, bson("ok", 0, "code", 391, "codeName", "ReauthenticationRequired", "errmsg", "sign in again").toBytes()) }
+        return message(id, bson("ok", 1).toBytes())
+    })
+    let q = MongoOptions.parse(f.uri("/?authMechanism=MONGODB-OIDC"))
+    q.oidcToken = fn() -> string { tokens += 1; return "jwt${tokens}" }
+    let c = MongoClient.connect(q)
+    c.database("x").runCommand(bson("ping", 1))
+    good[0] = "jwt2"
+    expire = true
+    c.database("x").runCommand(bson("ping", 1))                            // (sent again: it did not run)
+    assertEq("${tokens} ${again}", "2 1")
+    c.close()
+    good[0] = "none"
+    assertEq(mongoError(fn() { MongoClient.connect(q) }).code, 18)
+    f.stop()
+}
+
+// ── change streams ───────────────────────────────────────────────────────────
+
+test "change streams: every change is told once" {
+    let c = member("watched")
+    if (c == null) { return }
+    let client = c.client
+    c.insertOne(bson("_id", 0))
+    let s = c.watch(maxAwaitMs: 50)
+    assert(s.tryNext() == null && s.resumeToken() != null)
+    c.insertOne(bson("_id", 1, "n", 1))
+    c.updateOne(bson("_id", 1), bson("$set", bson("n", 2)))
+    c.replaceOne(bson("_id", 1), bson("n", 3))
+    c.deleteOne(bson("_id", 1))
+    let what = fn(d: BsonDocument) -> string { return "${d.getString("operationType")} ${d.path("documentKey._id")}" }
+    let first = s.next()
+    assertEq(what(first) + " " + first.getDocument("fullDocument").toString(), "insert 1 {\"_id\":1,\"n\":1}")
+    let token = s.resumeToken()
+    let u = s.next()
+    assertEq(what(u) + " ${u.path("updateDescription.updatedFields.n")} ${u.has("fullDocument")}", "update 1 2 false")
+    assertEq(what(s.next()) + ", " + what(s.next()), "replace 1, delete 1")
+    assert(s.tryNext() == null)
+    // Another goes on from any of them.
+    for (how in ["resumeAfter", "startAfter"]) {
+        let t = c.watch(options: bson(how, token), batchSize: 1)
+        assertEq(what(t.next()) + ", " + what(t.next()), "update 1, replace 1")
+        t.close()
+        assert(!t.isOpen() && !t.hasNext())
+    }
+    let at = c.watch(options: bson("startAtOperationTime", first.get("clusterTime")))
+    assertEq(what(at.next()), "insert 1")
+    at.close()
+    // Chosen and shaped, with what an updated document is now.
+    let some = c.watch([bson("$match", bson("operationType", "update")), bson("$project", bson("operationType", 1, "fullDocument", 1))], options: bson("fullDocument", "updateLookup"))
+    c.insertOne(bson("_id", 2, "n", 1))
+    c.updateOne(bson("_id", 2), bson("$inc", bson("n", 5)))
+    assertEq(some.next().getDocument("fullDocument").getInt("n"), 6 as long)
+    some.close()
+    let blind = c.watch([bson("$project", bson("_id", 0))])
+    c.insertOne(bson("_id", 3))
+    assert(mongoError(fn() { blind.next() }) != null)                      // (newer servers say so themselves)
+    blind.close()
+    // Of a database, and of everything.
+    let db = client.database().watch([bson("$match", bson("ns.coll", "watched2"))])
+    let all = client.watch([bson("$match", bson("ns.db", "watched_db"))])
+    client.database().collection("watched2").insertOne(bson("_id", "x"))
+    client.database("watched_db").collection("a").insertOne(bson("_id", "y"))
+    let e = db.next()
+    while (e.getString("operationType") != "insert") { e = db.next() }
+    assertEq(what(e), "insert x")
+    e = all.next()
+    while (e.getString("operationType") != "insert") { e = all.next() }
+    assertEq(what(e) + " " + "${e.path("ns.db")}", "insert y watched_db")
+    db.close()
+    all.close()
+    client.database("watched_db").drop()
+    // Dropping the collection ends its stream, after telling so.
+    while (s.tryNext() != null) { }
+    c.drop()
+    let end = ""
+    for (d in s) { end += d.getString("operationType") + " " }
+    assert(Str.endsWith(end, "drop invalidate "), end)
+    assert(!s.isOpen() && refused(fn() { s.next() }) == "the change stream has ended")
+    // Bounded by a context, and what it cannot be asked.
+    let brief = c.within(Context.withTimeout(400)).watch()
+    let late = false
+    try { brief.next() } catch (_x: TimeoutError) { late = true }
+    assert(late)
+    for (bad in [bson("resumeAfter", token, "startAfter", token), bson("startAtOperationTime", 5)]) { assert(refused(fn() { c.watch(options: bad) }) != "") }
+    assertEq(mongoError(fn() { c.watch([bson("$group", bson("_id", 1))]) }) == null, false)
+    if (server() != null) { assert(mongoError(fn() { fresh("alone").watch() }) != null) }     // (a server alone has none)
+    client.close()
+}
+
+test "change streams: they go on after failures" {
+    let c = member("resumed")
+    if (c == null) { return }
+    let client = c.client
+    c.insertOne(bson("_id", -1))
+    let s = c.watch(batchSize: 2, maxAwaitMs: 100)
+    let n = 0
+    let more = fn() { for (_i in 0..5) { c.insertOne(bson("_id", n)); n += 1 } }
+    let seen = 0
+    let all = fn(why: string) {
+        while (seen < n) { let d = s.next(); assertEq(d.path("documentKey._id") as long, seen as long, why); seen += 1 }
+        assert(s.tryNext() == null, why)
+    }
+    more()
+    all("none")
+    let label = bson("errorCode", 7, "errorLabels", bsonArray("ResumableChangeStreamError"))
+    for ((why, how) in [("cut", cut()), ("label", label), ("cursor", bson("errorCode", 43))]) {
+        more()
+        s.next()                                                           // (in the middle of a batch)
+        seen += 1
+        failing(client, 1, ["getMore"], how)
+        more()
+        all(why)
+    }
+    // Before anything was told: from when it was opened.
+    let early = c.watch(maxAwaitMs: 100)
+    failing(client, 1, ["getMore"], cut())
+    more()
+    assertEq(early.next().path("documentKey._id") as long, (n - 5) as long)
+    early.close()
+    // An error that is no passing one is thrown; and asked again, it goes on.
+    all("early")
+    failing(client, 1, ["getMore"], bson("errorCode", 2, "errorLabels", bsonArray()))
+    more()
+    assertEq(mongoError(fn() { s.next() }).code, 2)
+    all("after an error")
+    // One that never stops failing is not tried for ever.
+    failing(client, 50, ["getMore"], label)
+    assertEq(mongoError(fn() { s.next() }).code, 7)
+    client.database("admin").runCommand(bson("configureFailPoint", "failCommand", "mode", "off"))
+    more()
+    all("at last")
+    s.close()
+    client.close()
+}
+
+test "set of three: a change stream follows the primary" {
+    if (!three()) { return }
+    let c = MongoClient.open(uri("m0", "?replicaSet=rs3&w=majority"))
+    let k = c.database().collection("streamed")
+    k.insertOne(bson("_id", "first"))
+    let s = k.watch(maxAwaitMs: 200)
+    let n = new AtomicInt(0)
+    let stop = new AtomicInt(0)
+    let writer = Thread.spawn(fn() { while (stop.get() == 0) { k.insertOne(bson("_id", n.get())); n.increment(); Thread.sleepMs(5) } })
+    let seen = 0
+    let upTo = fn(m: int) { while (seen < m) { assertEq(s.next().path("documentKey._id") as long, seen as long); seen += 1 } }
+    upTo(20)
+    let was = known(c, "primary")[0]
+    let gone = nameOf(was)
+    Servers.crash(gone)
+    eventually("another primary", fn() => !known(c, "primary").isEmpty() && known(c, "primary")[0] != was)
+    upTo((n.get() as int) + 20)
+    stop.set(1)
+    writer.join()
+    upTo(n.get() as int)
+    assert(s.tryNext() == null)
+    s.close()
+    c.close()
+    Servers.run(gone, setArgs())
+    settled()
+}
+
+// ── a cluster in real DNS ────────────────────────────────────────────────────
+
+test "mongodb+srv: a replica set found through a name server, over TLS" {
+    if (!certified() || !Servers.has("dnsmasq")) { return }
+    try { if (Net.resolve("m.set.localhost").isEmpty()) { return } } catch (e: Exception) { print("(names under localhost do not resolve here)"); return }
+    let args = tlsArgs()
+    for (a in ["--replSet", "far", "--tlsAllowConnectionsWithoutCertificates", "--setParameter", "enableTestCommands=1", "--setParameter", "shutdownTimeoutMillisForSignaledShutdown=100"]) { args.push(a) }
+    let ports = [Servers.start("d0", args), Servers.start("d1", args)]
+    let ca = "tlsCAFile=" + Servers.folder() + "/root.pem"
+    let one = MongoClient.open("mongodb://d0.set.localhost:${ports[0]}/?directConnection=true&tls=true&" + ca)
+    let members = new Array<BsonDocument>()
+    for (i in 0..2) { members.push(bson("_id", i, "host", "d${i}.set.localhost:${ports[i]}", "priority", 1 - i)) }
+    one.database("admin").runCommand(bson("replSetInitiate", bson("_id", "far", "members", members, "settings", bson("electionTimeoutMillis", 1000, "heartbeatIntervalMillis", 200))))
+    one.close()
+    let port = Net.freePort()
+    let kid = new Command("dnsmasq").args(["--keep-in-foreground", "--conf-file=/dev/null", "--no-resolv", "--no-hosts", "--no-daemon", "--port=${port}", "--listen-address=127.0.0.1", "--bind-interfaces", "--pid-file",
+        "--srv-host=_mongodb._tcp.db.set.localhost,d0.set.localhost,${ports[0]}", "--srv-host=_mongodb._tcp.db.set.localhost,d1.set.localhost,${ports[1]}", "--txt-record=db.set.localhost,authSource=admin&replicaSet=far",
+        "--srv-host=_mongodb._tcp.evil.set.localhost,d0.other.localhost,${ports[0]}", "--local=/localhost/"]).spawn()
+    let pid = kid.pid()
+    %{ t_pids[t_pidn++] = pid; %}
+    let at = new DnsResolver(["127.0.0.1:${port}"]).timeoutMs(2000)
+    eventually("the name server", fn() { try { return !at.lookup("_mongodb._tcp.db.set.localhost", "SRV").isEmpty() } catch (e: Exception) { return false } })
+    let o = MongoOptions.parse("mongodb+srv://db.set.localhost/shop?" + ca)
+    o.dns = at
+    let c = MongoClient.connect(o)
+    assertEq("${o.tls} ${o.replicaSet} ${o.authSource} ${o.hosts.size()}", "true far admin 2")
+    let k = c.database().collection("far").withWriteConcern(new WriteConcern(2))
+    k.insertOne(bson("_id", 1))                                            // (it waits for the first election)
+    assertEq(Str.join(known(c, "primary"), " "), "d0.set.localhost:${ports[0]}")
+    assertEq(k.withReadPreference(new ReadPreference("secondary")).countDocuments(), 1 as long)
+    c.close()
+    let bad = MongoOptions.parse("mongodb+srv://evil.set.localhost/?" + ca)
+    bad.dns = at
+    assert(Str.contains(refused(fn() { MongoClient.connect(bad) }), "not in its domain"))
+    // (its certificate is checked against the names that DNS gave)
+    let strict = MongoOptions.parse("mongodb+srv://db.set.localhost/?serverSelectionTimeoutMS=1500")
+    strict.dns = at
+    assert(mongoError(fn() { MongoClient.connect(strict) }) != null)
+}
