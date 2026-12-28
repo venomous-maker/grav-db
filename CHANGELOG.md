@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.5.0 (2026-12-29)
+
 - **MongoDB** (3.6 and later), with no client library: `MongoClient.open("mongodb://...")`,
   databases, collections, cursors, aggregation, indexes and `runCommand`; SCRAM-SHA-256 and
   SCRAM-SHA-1, TLS, write concerns and read preferences, and a client that threads share.
