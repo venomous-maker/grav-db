@@ -39,7 +39,25 @@ compiler versions it builds with.
   `within(ctx)` for deadlines and cancelling; commands are client spans when tracing.
 - **BSON** and Extended JSON v2: `BsonDocument` (which keeps its fields' order), `bson(...)` or `BsonDocument.of(...)`,
   `doc.add(...)`, `Bson.array(...)`, `Bson.encode`, `decode` and `parse`, `ObjectId`, `Decimal128` and the other types.
-- It needs a grav newer than 1.24.0-beta.7, for variadic methods and `Crypto.pbkdf2` (it was 1.17.0).
+- **Arguments one after the other:** `db.query(sql, 18, "Ada")` beside `db.query(sql, [18, "Ada"])`, for `query`,
+  `queryOne`, `queryValue`, `execute`, `insert` and `each(sql, f, args...)`, and for a statement's `run`, `query`,
+  `queryOne` and `each(f, args...)`. `db.query(sql, null)`, which crashed, passes one NULL.
+  `ClientEncryption.createDataKey("name", "another")` takes names that way.
+  Two calls change: an `Array<int>` (or any but `Array<any>`) as the arguments, which did not compile, is now a
+  `DbError` when it runs, and a list chosen in place, `query(sql, c ? [1] : [2])`, has to be an `Array<any>`
+  variable first.
+- **Without a client library** the error says why it could not be loaded (`libpq.so.5: cannot open shared object
+  file: ...`, or the function it lacks). The five libraries are loaded through the standard library's `DynLib`.
+- **Fixed:** `BsonDocument.setAll` and `add` copy fields as they are. They decoded and encoded each, so
+  `doc.add("n", new BsonLong(5))` stored an int32, and a symbol became a string.
+- **Fixed:** a float in a SQLite column declared DECIMAL or NUMERIC that no `Decimal` can hold (`1e300`) ended the
+  query with a `ValueError`; it comes out as a float.
+- `ClientEncryption.DETERMINISTIC` and `RANDOM` are constants (they could be assigned).
+- **Faster:** fewer instructions in the client for building BSON (26% for a small document, 76% for an array of 1,000
+  numbers), checking it (21%) and `getInt`, `getFloat` and the like (24%); for `executeMany` in MySQL and PostgreSQL
+  (38% and 42%); and for floats in SQLite's DECIMAL columns (23%). Against a local MongoDB, `insertMany` took 15%
+  and reading a collection 31% less time.
+- It needs Grav 1.24.0-beta.8 (it was 1.17.0).
 
 ## 0.4.1 (2026-12-18)
 

@@ -282,6 +282,84 @@ test "documents and arrays from variadic methods" {
     assert(!d.has("a"))
 }
 
+test "fields are copied from one document to another as they are" {
+    // (decoded and written again, a small int64 became an int32)
+    let types = fn(d: BsonDocument) -> string { return Str.join(d.keys().mapTo(fn(k: string) => "${d.typeOf(k)}"), " ") }
+    assertEq(types(new BsonDocument().add("n", new BsonLong(5), "i", 5)), "Int64 Int32")
+    let all = everything()
+    let d = bson("first", 1, "long", "replaced").setAll(all)
+    for ((name, _v) in all) { assertEq("${d.typeOf(name)}", "${all.typeOf(name)}", name) }
+    assertEq(Bson.decode(Bson.encode(d)), d)
+    assertEq(new BsonDocument().setAll(all), all)
+    // A symbol and an undefined, which decode as a string and null, stay what they are.
+    let old = Bson.decode(Bytes.fromHex("14000000" + "0e7300" + "020000006100" + "067500" + "0a6e00" + "00"))
+    assertEq(types(new BsonDocument().setAll(old)), "Symbol Undefined Null")
+    // Itself, an empty one, one on another, and how deep they nest.
+    let me = bson("a", 1, "b", bson("c", 2))
+    assertEq(me.setAll(me).toString(), "{\"a\":1,\"b\":{\"c\":2}}")
+    assertEq(me.setAll(new BsonDocument()).size(), 2)
+    assertEq(new BsonDocument().setAll(new BsonDocument()), new BsonDocument())
+    let deep = new BsonDocument()
+    for (_i in 0..198) { deep = bson("d", deep) }
+    let on = new BsonDocument().setAll(deep)
+    assert(Bson.decode(Bson.encode(bson("x", on))).has("x"))
+    assert(refused(fn() { bson("x", bson("y", on)) }) != "")
+    // Past the 32 fields after which names are looked up in an index.
+    let many = new BsonDocument()
+    for (i in 0..100) { many.set("field ${i}", new BsonLong(i)) }
+    let into = bson("field 50", "x").setAll(many)
+    assertEq("${into.size()} ${into.keys()[0]} ${into.getInt("field 50")} ${into.typeOf("field 99")}", "100 field 50 50 Int64")
+}
+
+test "documents and arrays written in runs are as those written one by one" {
+    let mixed = bsonArray(1, "two", 3.5, null, true, new BsonLong(4), bson("x", 1), bsonArray(1, bsonArray()), new ObjectId(), "é", 5000000000 as long, Bytes.fromHex("00ff"), "end")
+    let one = new BsonDocument()
+    for (i, v in mixed) { one.set("${i}", v) }
+    let a = bson("a", mixed)
+    assertEq(a.getArray("a").size(), 13)
+    let b = new BsonDocument().__appendArray("a", one)
+    assertEq(a, b)
+    // Element names of 1, 2, 3 and 4 digits.
+    let n = new Array<any>()
+    let named = new BsonDocument()
+    for (i in 0..1234) { n.push(i * 3); named.set("${i}", i * 3) }
+    assertEq(bson("n", n), new BsonDocument().__appendArray("n", named))
+    // Pairs: objects among them, a name twice, more than 32, and what is wrong with one.
+    let id = new ObjectId()
+    assertEq(bson("a", 1, "id", id, "a", 2, "b", bson(), "c", "x"), new BsonDocument().set("a", 2).set("id", id).set("b", new BsonDocument()).set("c", "x"))
+    let pairs = new Array<any>()
+    let slow = new BsonDocument()
+    for (i in 0..80) { pairs.push("f${i % 70}"); pairs.push(i); slow.set("f${i % 70}", i) }
+    assertEq(bson(...pairs), slow)
+    let bad = %{ grav_strdup("a\xff") %} as string
+    for (f in [fn() { bson("ok", 1, bad, 2) }, fn() { bson("ok", 1, "s", bad) }, fn() { bson("ok", 1, "l", bsonArray(1, bad)) }, fn() { bson("ok", 1, "u", (-1 as long) as ulong) }]) {
+        assert(refused(f) != "")
+    }
+}
+
+test "names and texts of every length are found and checked" {
+    for (long in 0..40) {
+        let name = Str.repeat("n", long)
+        let d = bson("before", 1, name + "!", 2, name, "v${long}", name + "é", 3, "after", name)
+        assertEq(d.getString(name), "v${long}")
+        assertEq("${d.getInt(name + "é")} ${d.getInt(name + "!")} ${d.has(name + "?")} ${d.getString("after")}", "3 2 false " + name)
+        assertEq(Bson.decode(Bson.encode(d)), d)
+        // A NUL, or a byte that is not UTF-8, at each place of a text.
+        let whole = Bson.encode(bson("t", name))
+        for (i in 0..long) {
+            for (x in [0, 255, 195]) {
+                let b = whole.slice(0, whole.size())
+                b[11 + i] = x as byte
+                assert(refused(fn() { Bson.decode(b) }) != "", "${long} ${i} ${x}")
+            }
+        }
+    }
+    // Numbers of each kind, by getInt and getFloat.
+    let d = bson("i", -5, "l", -5000000000 as long, "f", 2.5, "t", " 12 ", "z", null, "b", true)
+    assertEq("${d.getInt("i")} ${d.getInt("l")} ${d.getInt("f")} ${d.getInt("t")} ${d.getInt("z")} ${d.getInt("none")} ${d.getInt("b")}", "-5 -5000000000 2 12 0 0 1")
+    assertEq("${d.getFloat("i")} ${d.getFloat("l")} ${d.getFloat("f")} ${d.getFloat("t")} ${d.getFloat("z")} ${d.getFloat("none")}", "-5 -5000000000 2.5 12 0 0")
+}
+
 test "ObjectIds" {
     let id = ObjectId.parse("57E193D7a9cc81b4027498b5")
     assertEq(id.toString(), "57e193d7a9cc81b4027498b5")
@@ -2869,6 +2947,8 @@ test "encryption: values go in and out, and the server sees none of them" {
     let index = vault.listIndexes()[1]
     assertEq("${index.getDocument("key")} ${index.getBool("unique")} ${index.getDocument("partialFilterExpression")}", "{\"keyAltNames\":1} true {\"keyAltNames\":{\"$exists\":true}}")
     assert(mongoError(fn() { crypt.createDataKey(["staff"]) }).isDuplicateKey())
+    let two = crypt.createDataKey("first name", "second name")
+    assertEq(vault.findById(two).getArray("keyAltNames").size(), 2)
     let plain = crypt.createDataKey()                                      // (several may have no name)
     crypt.createDataKey()
     let kept = vault.findById(key)

@@ -814,10 +814,9 @@ namespace db {
                 let n = d.__size();
                 let id: ObjectId = ids == null ? null : ids[i];
                 if (id == null) { b.appendRaw(p, n); continue; }
-                let hex = id.toBytes();
-                let q = hex.rawData();
-                b.appendUintLE(n + 17, 4).appendByte(7).appendString("_id").appendByte(0);
-                b.appendRaw(q, 12);
+                %{ grav_u8 grav_h[21] = { 0, 0, 0, 0, 0x07, '_', 'i', 'd', 0 };      /* (its length, and the field) */
+                   grav_bson_w32(grav_h, (uint32_t)n + 17); grav_oid_put(grav_h + 9, id->hi, id->lo); %};
+                b.appendRaw(%{ grav_h %} as byte*, 21);
                 b.appendRaw(%{ (grav_u8*)p + 4 %} as byte*, n - 4);
             }
         }

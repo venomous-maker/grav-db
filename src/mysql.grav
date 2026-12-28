@@ -21,7 +21,6 @@ namespace db {
 
     %{
     #include <ctype.h>
-    #include <dlfcn.h>
     #include <limits.h>
     #include <math.h>
     #include <pthread.h>
@@ -70,39 +69,49 @@ namespace db {
     /* MariaDB's extended metadata (JSON columns are LONGTEXT marked "json"); libmysqlclient has none. */
     typedef struct { const char* str; size_t length; } grav_my_cstr;
     static int (*grav_my_field_attr)(grav_my_cstr*, const void*, int);
+    static const GravDynSym grav_my_syms[] = {
+        GRAV_DYN_SYM(0, grav_my.init, "mysql_init"),
+        GRAV_DYN_SYM(0, grav_my.real_connect, "mysql_real_connect"),
+        GRAV_DYN_SYM(0, grav_my.options, "mysql_options"),
+        GRAV_DYN_SYM(0, grav_my.real_query, "mysql_real_query"),
+        GRAV_DYN_SYM(0, grav_my.store_result, "mysql_store_result"),
+        GRAV_DYN_SYM(0, grav_my.use_result, "mysql_use_result"),
+        GRAV_DYN_SYM(0, grav_my.fetch_row, "mysql_fetch_row"),
+        GRAV_DYN_SYM(0, grav_my.fetch_lengths, "mysql_fetch_lengths"),
+        GRAV_DYN_SYM(0, grav_my.fetch_fields, "mysql_fetch_fields"),
+        GRAV_DYN_SYM(0, grav_my.num_fields, "mysql_num_fields"),
+        GRAV_DYN_SYM(0, grav_my.num_rows, "mysql_num_rows"),
+        GRAV_DYN_SYM(0, grav_my.field_count, "mysql_field_count"),
+        GRAV_DYN_SYM(0, grav_my.affected_rows, "mysql_affected_rows"),
+        GRAV_DYN_SYM(0, grav_my.insert_id, "mysql_insert_id"),
+        GRAV_DYN_SYM(0, grav_my.next_result, "mysql_next_result"),
+        GRAV_DYN_SYM(0, grav_my.more_results, "mysql_more_results"),
+        GRAV_DYN_SYM(0, grav_my.free_result, "mysql_free_result"),
+        GRAV_DYN_SYM(0, grav_my.error, "mysql_error"),
+        GRAV_DYN_SYM(0, grav_my.errnum, "mysql_errno"),
+        GRAV_DYN_SYM(0, grav_my.sqlstate, "mysql_sqlstate"),
+        GRAV_DYN_SYM(0, grav_my.close, "mysql_close"),
+        GRAV_DYN_SYM(0, grav_my.get_client_info, "mysql_get_client_info"),
+        GRAV_DYN_SYM(0, grav_my.get_server_info, "mysql_get_server_info"),
+        GRAV_DYN_SYM(0, grav_my.ping, "mysql_ping"),
+        GRAV_DYN_SYM(0, grav_my.real_escape_string, "mysql_real_escape_string"),
+        GRAV_DYN_EITHER(0, grav_my.library_init, "mysql_library_init", "mysql_server_init"),
+        GRAV_DYN_OPTIONAL(0, grav_my_thread_init, "mysql_thread_init"),
+        GRAV_DYN_OPTIONAL(0, grav_my_field_attr, "mariadb_field_attr"),
+    };
+    _Static_assert(GRAV_DYN_COUNT(grav_my_syms) == sizeof grav_my / sizeof(void*) + 2, "a function is missing from grav_my_syms");
+    static GravDynTable grav_my_lib = {
+        .file = { { { "libmariadb.so.3", "libmariadb.so", "libmysqlclient.so.24", "libmysqlclient.so.21",
+                       "libmysqlclient.so", "libmariadb.dylib", "libmysqlclient.dylib" }, 1 } },
+        .syms = grav_my_syms, .count = GRAV_DYN_COUNT(grav_my_syms),
+    };
     static int grav_my_ok = 0;
     static pthread_once_t grav_my_once = PTHREAD_ONCE_INIT;
-
-    static void grav_my_load(void) {
-        static const char* const names[] = { "libmariadb.so.3", "libmariadb.so", "libmysqlclient.so.24", "libmysqlclient.so.21",
-                                             "libmysqlclient.so", "libmariadb.dylib", "libmysqlclient.dylib", 0 };
-        void* h = 0;
-        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (!h) return;
-    #define GRAV_MY_FN(field, name) *(void**)(&grav_my.field) = dlsym(h, name)
-        GRAV_MY_FN(init, "mysql_init"); GRAV_MY_FN(real_connect, "mysql_real_connect");
-        GRAV_MY_FN(options, "mysql_options"); GRAV_MY_FN(real_query, "mysql_real_query");
-        GRAV_MY_FN(store_result, "mysql_store_result"); GRAV_MY_FN(use_result, "mysql_use_result");
-        GRAV_MY_FN(fetch_row, "mysql_fetch_row");
-        GRAV_MY_FN(fetch_lengths, "mysql_fetch_lengths"); GRAV_MY_FN(fetch_fields, "mysql_fetch_fields");
-        GRAV_MY_FN(num_fields, "mysql_num_fields"); GRAV_MY_FN(num_rows, "mysql_num_rows");
-        GRAV_MY_FN(field_count, "mysql_field_count"); GRAV_MY_FN(affected_rows, "mysql_affected_rows");
-        GRAV_MY_FN(insert_id, "mysql_insert_id"); GRAV_MY_FN(next_result, "mysql_next_result");
-        GRAV_MY_FN(more_results, "mysql_more_results"); GRAV_MY_FN(free_result, "mysql_free_result");
-        GRAV_MY_FN(error, "mysql_error"); GRAV_MY_FN(errnum, "mysql_errno"); GRAV_MY_FN(sqlstate, "mysql_sqlstate"); GRAV_MY_FN(close, "mysql_close");
-        GRAV_MY_FN(get_client_info, "mysql_get_client_info"); GRAV_MY_FN(get_server_info, "mysql_get_server_info");
-        GRAV_MY_FN(ping, "mysql_ping"); GRAV_MY_FN(real_escape_string, "mysql_real_escape_string");
-        GRAV_MY_FN(library_init, "mysql_library_init");
-        if (!grav_my.library_init) GRAV_MY_FN(library_init, "mysql_server_init");   /* (libmariadb's name) */
-    #undef GRAV_MY_FN
-        *(void**)(&grav_my_thread_init) = dlsym(h, "mysql_thread_init");
-        *(void**)(&grav_my_field_attr) = dlsym(h, "mariadb_field_attr");
-        void** all = (void**)&grav_my;
-        for (size_t i = 0; i < sizeof grav_my / sizeof(void*); i++) if (!all[i]) return;
-        grav_my_ok = grav_my.library_init(0, 0, 0) == 0;
-    }
+    /* (the client library wants to be started once, after it was loaded) */
+    static void grav_my_start(void) { grav_my_ok = grav_my.library_init(0, 0, 0) == 0; }
     static int grav_my_ready(void) {
-        pthread_once(&grav_my_once, grav_my_load);
+        if (!grav_dyn_ready(&grav_my_lib)) return 0;
+        pthread_once(&grav_my_once, grav_my_start);
         if (grav_my_ok && grav_my_thread_init) grav_my_thread_init();   /* (once per thread is enough; more is harmless) */
         return grav_my_ok;
     }
@@ -282,13 +291,13 @@ namespace db {
         int k = 0;
         switch (v.tag) {
             case GRAV_ANY_NULL: grav_my_seg(h, i); grav_my_put(h, "NULL", 4); return 0;
-            case GRAV_ANY_INT: case GRAV_ANY_ENUM: k = snprintf(tmp, sizeof tmp, "%lld", (long long)v.v.i); break;
-            case GRAV_ANY_UINT: k = snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)v.v.u); break;
+            case GRAV_ANY_INT: case GRAV_ANY_ENUM: k = grav_db_itext(tmp, (long long)v.v.i); break;
+            case GRAV_ANY_UINT: k = grav_db_utext(tmp, (unsigned long long)v.v.u, 0); break;
             case GRAV_ANY_BOOL: tmp[0] = v.v.b ? '1' : '0'; k = 1; break;
             case GRAV_ANY_FLOAT: {
                 double d = v.v.f;
                 if (!isfinite(d)) return -2;
-                for (int p = 15; p <= 17; p++) { k = snprintf(tmp, sizeof tmp, "%.*g", p, d); if (strtod(tmp, 0) == d) break; }
+                k = grav_db_ftext(tmp, d);
                 if (!strpbrk(tmp, "eEni")) { memcpy(tmp + k, "e0", 3); k += 2; }   /* (a DOUBLE literal, not a DECIMAL one) */
                 break;
             }
@@ -539,7 +548,8 @@ namespace db {
         }
         private static fn unescape(s: string) -> string { return %{ grav_my_unescape(s) %} as string; }
         private static fn need() {
-            if (!MySql.available()) { throw new StateError("MySQL is not available: no libmariadb or libmysqlclient could be loaded"); }
+            if (!MySql.available()) { throw new StateError("MySQL is not available: no libmariadb or libmysqlclient could be loaded: " +
+                                                              %{ grav_strdup(grav_my_lib.why[0] ? grav_my_lib.why : "it did not start") %} as string); }
         }
     }
 
@@ -838,6 +848,7 @@ namespace db {
         }
         // Writes `args` in place of the `?`s (their count must match).
         private fn write(args: Array<any>) {
+            if (args == null) { self.write(__null()); return; }
             let h = self.h;
             let want = %{ ((grav_my_stmt*)h)->n %} as int;
             if (args.size() != want) {

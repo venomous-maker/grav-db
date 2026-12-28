@@ -17,8 +17,6 @@ import "database.grav"
 namespace db {
 
     %{
-    #include <dlfcn.h>
-    #include <pthread.h>
     #include <string.h>
     typedef struct sqlite3 sqlite3;
     typedef struct sqlite3_stmt sqlite3_stmt;
@@ -55,42 +53,50 @@ namespace db {
         const char* (*libversion)(void);
         int (*get_autocommit)(sqlite3*);
     } grav_sq;
-    static int grav_sq_ok = 0;
-    static pthread_once_t grav_sq_once = PTHREAD_ONCE_INIT;
     enum { GRAV_SQ_OK = 0, GRAV_SQ_ROW = 100, GRAV_SQ_DONE = 101 };
     #define GRAV_SQ_STATIC ((void (*)(void*))0)              /* the value outlives the statement's use of it */
 
     static void (*grav_sq_set_rowid)(sqlite3*, long long);   /* (3.18 and later) */
-    static void grav_sq_load(void) {
-        static const char* const names[] = { "libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", "libsqlite3.0.dylib", 0 };
-        void* h = 0;
-        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
-        if (!h) return;
-    #define GRAV_SQ_FN(field, name) *(void**)(&grav_sq.field) = dlsym(h, name)
-        GRAV_SQ_FN(open_v2, "sqlite3_open_v2"); GRAV_SQ_FN(close_v2, "sqlite3_close_v2");
-        GRAV_SQ_FN(prepare_v2, "sqlite3_prepare_v2"); GRAV_SQ_FN(step, "sqlite3_step");
-        GRAV_SQ_FN(finalize, "sqlite3_finalize"); GRAV_SQ_FN(reset, "sqlite3_reset");
-        GRAV_SQ_FN(clear_bindings, "sqlite3_clear_bindings"); GRAV_SQ_FN(bind_int64, "sqlite3_bind_int64");
-        GRAV_SQ_FN(bind_double, "sqlite3_bind_double"); GRAV_SQ_FN(bind_text, "sqlite3_bind_text");
-        GRAV_SQ_FN(bind_blob, "sqlite3_bind_blob"); GRAV_SQ_FN(bind_null, "sqlite3_bind_null");
-        GRAV_SQ_FN(bind_parameter_count, "sqlite3_bind_parameter_count");
-        GRAV_SQ_FN(column_count, "sqlite3_column_count"); GRAV_SQ_FN(column_name, "sqlite3_column_name");
-        GRAV_SQ_FN(column_decltype, "sqlite3_column_decltype");
-        GRAV_SQ_FN(column_type, "sqlite3_column_type"); GRAV_SQ_FN(column_int64, "sqlite3_column_int64");
-        GRAV_SQ_FN(column_double, "sqlite3_column_double"); GRAV_SQ_FN(column_text, "sqlite3_column_text");
-        GRAV_SQ_FN(column_blob, "sqlite3_column_blob"); GRAV_SQ_FN(column_bytes, "sqlite3_column_bytes");
-        GRAV_SQ_FN(errmsg, "sqlite3_errmsg"); GRAV_SQ_FN(extended_errcode, "sqlite3_extended_errcode");
-        GRAV_SQ_FN(changes, "sqlite3_changes"); GRAV_SQ_FN(last_insert_rowid, "sqlite3_last_insert_rowid");
-        GRAV_SQ_FN(exec, "sqlite3_exec"); GRAV_SQ_FN(free, "sqlite3_free");
-        GRAV_SQ_FN(busy_timeout, "sqlite3_busy_timeout"); GRAV_SQ_FN(libversion, "sqlite3_libversion");
-        GRAV_SQ_FN(get_autocommit, "sqlite3_get_autocommit");
-    #undef GRAV_SQ_FN
-        *(void**)(&grav_sq_set_rowid) = dlsym(h, "sqlite3_set_last_insert_rowid");
-        void** all = (void**)&grav_sq;
-        grav_sq_ok = 1;
-        for (size_t i = 0; i < sizeof grav_sq / sizeof(void*); i++) if (!all[i]) grav_sq_ok = 0;
-    }
-    static int grav_sq_ready(void) { pthread_once(&grav_sq_once, grav_sq_load); return grav_sq_ok; }
+    static const GravDynSym grav_sq_syms[] = {
+        GRAV_DYN_SYM(0, grav_sq.open_v2, "sqlite3_open_v2"),
+        GRAV_DYN_SYM(0, grav_sq.close_v2, "sqlite3_close_v2"),
+        GRAV_DYN_SYM(0, grav_sq.prepare_v2, "sqlite3_prepare_v2"),
+        GRAV_DYN_SYM(0, grav_sq.step, "sqlite3_step"),
+        GRAV_DYN_SYM(0, grav_sq.finalize, "sqlite3_finalize"),
+        GRAV_DYN_SYM(0, grav_sq.reset, "sqlite3_reset"),
+        GRAV_DYN_SYM(0, grav_sq.clear_bindings, "sqlite3_clear_bindings"),
+        GRAV_DYN_SYM(0, grav_sq.bind_int64, "sqlite3_bind_int64"),
+        GRAV_DYN_SYM(0, grav_sq.bind_double, "sqlite3_bind_double"),
+        GRAV_DYN_SYM(0, grav_sq.bind_text, "sqlite3_bind_text"),
+        GRAV_DYN_SYM(0, grav_sq.bind_blob, "sqlite3_bind_blob"),
+        GRAV_DYN_SYM(0, grav_sq.bind_null, "sqlite3_bind_null"),
+        GRAV_DYN_SYM(0, grav_sq.bind_parameter_count, "sqlite3_bind_parameter_count"),
+        GRAV_DYN_SYM(0, grav_sq.column_count, "sqlite3_column_count"),
+        GRAV_DYN_SYM(0, grav_sq.column_name, "sqlite3_column_name"),
+        GRAV_DYN_SYM(0, grav_sq.column_decltype, "sqlite3_column_decltype"),
+        GRAV_DYN_SYM(0, grav_sq.column_type, "sqlite3_column_type"),
+        GRAV_DYN_SYM(0, grav_sq.column_int64, "sqlite3_column_int64"),
+        GRAV_DYN_SYM(0, grav_sq.column_double, "sqlite3_column_double"),
+        GRAV_DYN_SYM(0, grav_sq.column_text, "sqlite3_column_text"),
+        GRAV_DYN_SYM(0, grav_sq.column_blob, "sqlite3_column_blob"),
+        GRAV_DYN_SYM(0, grav_sq.column_bytes, "sqlite3_column_bytes"),
+        GRAV_DYN_SYM(0, grav_sq.errmsg, "sqlite3_errmsg"),
+        GRAV_DYN_SYM(0, grav_sq.extended_errcode, "sqlite3_extended_errcode"),
+        GRAV_DYN_SYM(0, grav_sq.changes, "sqlite3_changes"),
+        GRAV_DYN_SYM(0, grav_sq.last_insert_rowid, "sqlite3_last_insert_rowid"),
+        GRAV_DYN_SYM(0, grav_sq.exec, "sqlite3_exec"),
+        GRAV_DYN_SYM(0, grav_sq.free, "sqlite3_free"),
+        GRAV_DYN_SYM(0, grav_sq.busy_timeout, "sqlite3_busy_timeout"),
+        GRAV_DYN_SYM(0, grav_sq.libversion, "sqlite3_libversion"),
+        GRAV_DYN_SYM(0, grav_sq.get_autocommit, "sqlite3_get_autocommit"),
+        GRAV_DYN_OPTIONAL(0, grav_sq_set_rowid, "sqlite3_set_last_insert_rowid"),
+    };
+    _Static_assert(GRAV_DYN_COUNT(grav_sq_syms) == sizeof grav_sq / sizeof(void*) + 1, "a function is missing from grav_sq_syms");
+    static GravDynTable grav_sq_lib = {
+        .file = { { { "libsqlite3.so.0", "libsqlite3.so", "libsqlite3.dylib", "libsqlite3.0.dylib" }, 1 } },
+        .syms = grav_sq_syms, .count = GRAV_DYN_COUNT(grav_sq_syms),
+    };
+    static int grav_sq_ready(void) { return grav_dyn_ready(&grav_sq_lib); }
     static const char* grav_sq_copy(const char* s, int n) {
         if (!s) s = "";
         if (n < 0) n = (int)strlen(s);
@@ -184,7 +190,7 @@ namespace db {
             return new SqliteConnection(db, path);
         }
         private static fn need() {
-            if (!Sqlite.available()) { throw new StateError("SQLite is not available: libsqlite3 could not be loaded"); }
+            if (!Sqlite.available()) { throw new StateError("SQLite is not available: libsqlite3 could not be loaded: " + %{ grav_strdup(grav_sq_lib.why) %} as string); }
         }
     }
 
@@ -414,6 +420,7 @@ namespace db {
 
         // Binds `args` to the `?`s (their count must match).
         private fn start(args: Array<any>) {
+            if (args == null) { self.start(__null()); return; }
             if (self.closed) { throw new StateError("the statement is closed: " + self.sql); }
             if (self.__tx.lostTo != null) { self.__tx.check(); }
             let st = self.st;
@@ -498,7 +505,7 @@ namespace db {
                 let kind = self.kinds[j];
                 if (kind == 2 && v is string) { let d = DateTime.tryParse(v as string); if (d != null) { vals.set(at + i, d); } }
                 else if (kind == 3) {
-                    let d: Decimal = v is long ? Decimal.of(v as long) : v is float ? Decimal.fromFloat(v as float) : v is string ? Decimal.tryParse(v as string) : null;
+                    let d: Decimal = v is long ? Decimal.of(v as long) : v is float ? __tryDecimal(v as float) : v is string ? Decimal.tryParse(v as string) : null;
                     if (d != null) { vals.set(at + i, d); }
                 } else if (kind == 4 && v is string) { let js = Json.tryParse(v as string); if (js != null) { vals.set(at + i, js); } }
             }

@@ -1,0 +1,80 @@
+// What the SQL drivers cost on this side of the database. SQLite in memory needs nothing:
+//
+//   grav bench/sql.grav -O2 -b -o /var/tmp/sql-bench && /var/tmp/sql-bench
+//   /var/tmp/sql-bench 5 "mysql://user:password@127.0.0.1/grav_test"        (or postgresql://...)
+//
+// Each time is the best of 5 rounds (or of as many as the first argument says). It makes, and
+// drops, the table gdb_bench. With a third argument only the parts whose name holds it are run, and a
+// fourth says how many rows (50,000).
+import "std"
+import "../src/db.grav"
+use db.*
+
+class Bench {
+    static rounds: int = 5
+    static only: string = ""
+    static fn time(what: string, body: fn()) {
+        if (!Str.contains(what, Bench.only)) { return }
+        let least = 1e9
+        for (_r in 0..Bench.rounds) {
+            let t = Time.monotonicNs()
+            body()
+            least = Math.min(least, (Time.monotonicNs() - t) as float / 1e6)
+        }
+        print(Str.padRight(what, 34, " ") + Format.fixed(least, 2) + " ms")
+    }
+}
+
+fn main(args: Array<string>) {
+    if (!args.isEmpty()) { Bench.rounds = Format.toInt(args[0]) }
+    let url = args.size() > 1 ? args[1] : ""
+    if (args.size() > 2) { Bench.only = args[2] }
+    let open = fn() -> Connection {
+        return Str.startsWith(url, "mysql") ? MySql.open(url) as Connection : Str.startsWith(url, "postgres") ? Postgres.open(url) as Connection : Sqlite.open(":memory:") as Connection
+    }
+    let db = open()
+    let here = db.driver() == "sqlite"
+    db.exec("DROP TABLE IF EXISTS gdb_bench")
+    db.exec("CREATE TABLE gdb_bench (id INTEGER PRIMARY KEY, name VARCHAR(80), age INTEGER, score DOUBLE PRECISION, note TEXT, born TIMESTAMP NULL, price DECIMAL(10,2))")
+    let count = args.size() > 3 ? Format.toInt(args[3]) : 50000
+    let rows = new Array<Array<any>>(count)
+    for (i in 0..count) { rows.push([i, "user ${i}", i % 90, i * 0.5, "a note on user ${i}, as notes go", "2024-02-28 09:30:15", "${i % 1000}.50"]) }
+    let insert = "INSERT INTO gdb_bench (id, name, age, score, note, born, price) VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+    db.executeMany(insert, rows)
+    Bench.time("executeMany of ${count}", fn() { db.exec("DELETE FROM gdb_bench"); db.executeMany(insert, rows) })
+    Bench.time("query, 5 plain columns", fn() {
+        let sum = 0 as long
+        for (r in db.query("SELECT id, name, age, score, note FROM gdb_bench")) { sum += r.getInt("age") + r.getString("name").length }
+        assert(sum > 0, "nothing")
+    })
+    Bench.time("query, date and decimal", fn() {
+        let n = 0
+        for (r in db.query("SELECT id, born, price FROM gdb_bench")) { if (r.getDecimal("price") != null) { n += 1 } }
+        assert(n == count, "${n}")
+    })
+    Bench.time("each, 5 plain columns", fn() {
+        let sum = 0 as long
+        db.each("SELECT id, name, age, score, note FROM gdb_bench", [], fn(r: Row) { sum += r.getInt("age") })
+        assert(sum > 0, "nothing")
+    })
+    let ones = here ? count * 4 : count / 10
+    Bench.time("queryOne by id, ${ones}", fn() {
+        let sum = 0 as long
+        for (i in 0..ones) { sum += db.queryOne("SELECT name, age FROM gdb_bench WHERE id = ?", [i % count]).getInt("age") }
+        assert(sum > 0, "nothing")
+    })
+    Bench.time("queryOne, SQL built, ${ones}", fn() {
+        let col = "age"
+        for (i in 0..ones) { db.queryOne("SELECT name, " + col + " FROM gdb_bench WHERE id = ?", [i % count]) }
+    })
+    Bench.time("execute update by id, ${ones}", fn() {
+        db.transaction(fn() { for (i in 0..ones) { db.execute("UPDATE gdb_bench SET age = ? WHERE id = ?", [i % 90, i % count]) } })
+    })
+    let pool = new Pool(4, open)
+    Bench.time("pool.with, ${count * 4}", fn() { for (_i in 0..count * 4) { pool.with(fn(c: Connection) { c.isOpen() }) } })
+    pool.close()
+    db.exec("DROP TABLE gdb_bench")
+    db.close()
+    print(Str.padRight("peak memory", 34, " ") + Format.fixed(Process.peakMemoryUsage() as float / 1048576.0, 1) + " MiB")
+}

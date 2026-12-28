@@ -14,9 +14,7 @@ import "mongo.grav"
 namespace db {
 
     %{
-    #include <dlfcn.h>
     #include <netdb.h>
-    #include <pthread.h>
     #include <stdint.h>
     #include <stdio.h>
     #include <string.h>
@@ -49,24 +47,25 @@ namespace db {
         uint32_t (*release_buffer)(uint32_t*, grav_gss_buf*);
         uint32_t (*display_status)(uint32_t*, uint32_t, int, const grav_gss_oid*, uint32_t*, grav_gss_buf*);
     } grav_gss;
-    static int grav_gss_ok = 0;
-    static pthread_once_t grav_gss_once = PTHREAD_ONCE_INIT;
-    static void grav_gss_load(void) {
-        static const char* const names[] = { "libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi_krb5.dylib", 0 };
-        void* h = 0;
-        for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-        if (!h) return;
-    #define GRAV_GSS_FN(name) *(void**)(&grav_gss.name) = dlsym(h, "gss_" #name)
-        GRAV_GSS_FN(import_name); GRAV_GSS_FN(release_name); GRAV_GSS_FN(acquire_cred); GRAV_GSS_FN(acquire_cred_with_password);
-        GRAV_GSS_FN(release_cred); GRAV_GSS_FN(init_sec_context); GRAV_GSS_FN(delete_sec_context); GRAV_GSS_FN(wrap);
-        GRAV_GSS_FN(unwrap); GRAV_GSS_FN(release_buffer); GRAV_GSS_FN(display_status);
-    #undef GRAV_GSS_FN
-        void** all = (void**)&grav_gss;
-        int ok = 1;
-        for (size_t i = 0; i < sizeof grav_gss / sizeof(void*); i++) if (!all[i]) ok = 0;
-        grav_gss_ok = ok;
-    }
-    static int grav_gss_ready(void) { pthread_once(&grav_gss_once, grav_gss_load); return grav_gss_ok; }
+    static const GravDynSym grav_gss_syms[] = {
+        GRAV_DYN_SYM(0, grav_gss.import_name, "gss_import_name"),
+        GRAV_DYN_SYM(0, grav_gss.release_name, "gss_release_name"),
+        GRAV_DYN_SYM(0, grav_gss.acquire_cred, "gss_acquire_cred"),
+        GRAV_DYN_SYM(0, grav_gss.acquire_cred_with_password, "gss_acquire_cred_with_password"),
+        GRAV_DYN_SYM(0, grav_gss.release_cred, "gss_release_cred"),
+        GRAV_DYN_SYM(0, grav_gss.init_sec_context, "gss_init_sec_context"),
+        GRAV_DYN_SYM(0, grav_gss.delete_sec_context, "gss_delete_sec_context"),
+        GRAV_DYN_SYM(0, grav_gss.wrap, "gss_wrap"),
+        GRAV_DYN_SYM(0, grav_gss.unwrap, "gss_unwrap"),
+        GRAV_DYN_SYM(0, grav_gss.release_buffer, "gss_release_buffer"),
+        GRAV_DYN_SYM(0, grav_gss.display_status, "gss_display_status"),
+    };
+    _Static_assert(GRAV_DYN_COUNT(grav_gss_syms) == sizeof grav_gss / sizeof(void*), "a function is missing from grav_gss_syms");
+    static GravDynTable grav_gss_lib = {
+        .file = { { { "libgssapi_krb5.so.2", "libgssapi_krb5.so", "libgssapi_krb5.dylib" }, 0 } },
+        .syms = grav_gss_syms, .count = GRAV_DYN_COUNT(grav_gss_syms),
+    };
+    static int grav_gss_ready(void) { return grav_dyn_ready(&grav_gss_lib); }
 
     /* One side of a conversation. */
     typedef struct { void* name; void* cred; void* ctx; } grav_gss_client;
@@ -197,7 +196,7 @@ namespace db {
     class MongoKerberos {
         // Whether libgssapi_krb5 is here.
         static fn available() -> bool { return %{ grav_gss_ready() %} as bool; }
-        static fn __need() { if (!MongoKerberos.available()) { throw new StateError("authMechanism GSSAPI needs the system's Kerberos library, libgssapi_krb5.so.2 (Debian's libgssapi-krb5-2), which is not here"); } }
+        static fn __need() { if (!MongoKerberos.available()) { throw new StateError("authMechanism GSSAPI needs the system's Kerberos library, libgssapi_krb5.so.2 (Debian's libgssapi-krb5-2), which is not here: " + %{ grav_strdup(grav_gss_lib.why) %} as string); } }
         static fn __bad(why: string) -> MongoError { return MongoAuth.bad("Kerberos: " + why); }
 
         // Sets an authMechanismProperties of a URI; false when it is not one of these.
