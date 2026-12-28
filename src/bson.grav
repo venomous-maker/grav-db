@@ -73,8 +73,47 @@ namespace db {
 
     /* ── checking ── */
 
+    #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    #define GRAV_BSON_WORDS 1
+    #define GRAV_BSON_01 0x0101010101010101ULL
+    #define GRAV_BSON_80 0x8080808080808080ULL
+    #else
+    #define GRAV_BSON_WORDS 0
+    #endif
+    /* How many of s[0..n), from the start, are ASCII and not NUL: eight at a time. (A borrow in
+       w - 01.. only goes up from a byte that is 0, so the lowest bit set is always a true one.) */
+    static inline long long grav_bson_plain(const grav_u8* s, long long n) {
+        long long i = 0;
+    #if GRAV_BSON_WORDS
+        for (uint64_t w; i + 8 <= n; i += 8) {
+            memcpy(&w, s + i, 8);
+            uint64_t m = ((w - GRAV_BSON_01) | w) & GRAV_BSON_80;
+            if (m) return i + (__builtin_ctzll(m) >> 3);
+        }
+    #endif
+        while (i < n && s[i] && s[i] < 0x80) i++;
+        return i;
+    }
+    /* strlen(k), for a text whose NUL is before `end`. */
+    static inline size_t grav_bson_klen(const grav_u8* k, const grav_u8* end) {
+    #if GRAV_BSON_WORDS
+        const grav_u8* at = k;
+        for (uint64_t w; end - at >= 8; at += 8) {
+            memcpy(&w, at, 8);
+            uint64_t m = (w - GRAV_BSON_01) & ~w & GRAV_BSON_80;
+            if (m) return (size_t)(at - k) + (size_t)(__builtin_ctzll(m) >> 3);
+        }
+        while (*at) at++;
+        return (size_t)(at - k);
+    #else
+        (void)end;
+        return strlen((const char*)k);
+    #endif
+    }
     /* The length of the text at p[pos..end) up to its NUL, or -1 with *err. */
-    static long long grav_bson_ccheck(const grav_u8* p, long long pos, long long end, const char* what, const char** err) {
+    static inline long long grav_bson_ccheck(const grav_u8* p, long long pos, long long end, const char* what, const char** err) {
+        long long a = grav_bson_plain(p + pos, end - pos);
+        if (pos + a < end && !p[pos + a]) return a;
         const grav_u8* z = pos < end ? (const grav_u8*)memchr(p + pos, 0, (size_t)(end - pos)) : 0;
         if (!z) { *err = what; return -1; }
         long long n = z - (p + pos);
@@ -88,8 +127,10 @@ namespace db {
         if (n < 1 || n > end - pos - 4) { *err = "a string with a bad length"; return -1; }
         const grav_u8* s = p + pos + 4;
         if (s[n - 1] != 0) { *err = "a string without its ending NUL"; return -1; }
-        if (memchr(s, 0, (size_t)n - 1)) { *err = "a NUL inside a string"; return -1; }
-        if (!grav_bson_utf8(s, n - 1)) { *err = "text that is not UTF-8"; return -1; }
+        long long a = grav_bson_plain(s, n - 1);
+        if (a == n - 1) return 4 + n;
+        if (memchr(s + a, 0, (size_t)(n - 1 - a))) { *err = "a NUL inside a string"; return -1; }
+        if (!grav_bson_utf8(s + a, n - 1 - a)) { *err = "text that is not UTF-8"; return -1; }
         return 4 + n;
     }
     /* Checks the one document that p[0..n) must be: how deep it nests (1: not at
@@ -195,18 +236,19 @@ namespace db {
             default: return 0;
         }
     }
-    /* Fields are named by the offset of their type byte; the first is at 4, and the one at n - 1 is no field. */
-    static inline int grav_bson_val(const grav_u8* p, int off) { return off + 2 + (int)strlen((const char*)p + off + 1); }
+    /* Fields are named by the offset of their type byte; the first is at 4, and the one at n - 1 is no field.
+       (p is where the document starts, with its length.) */
+    static inline int grav_bson_val(const grav_u8* p, int off) { return off + 2 + (int)grav_bson_klen(p + off + 1, p + grav_bson_r32(p)); }
     static inline int grav_bson_next(const grav_u8* p, int off) { int v = grav_bson_val(p, off); return v + (int)grav_bson_vlen(p[off], p + v); }
     /* Where field `key` is, or -1; *seen counts the fields passed. */
     static int grav_bson_find(const grav_u8* p, int n, const char* key, size_t kn, int* seen) {
         int c = 0;
         for (int off = 4; off < n - 1; c++) {
-            const char* k = (const char*)p + off + 1;
-            size_t l = strlen(k);
-            if (l == kn && !memcmp(k, key, kn)) { *seen = c; return off; }
+            const grav_u8* k = p + off + 1;
+            size_t l = grav_bson_klen(k, p + n);
+            if (l == kn && *k == (grav_u8)*key && !memcmp(k, key, kn)) { *seen = c; return off; }
             off += 2 + (int)l;
-            off += (int)grav_bson_vlen(((const grav_u8*)k)[-1], p + off);
+            off += (int)grav_bson_vlen(k[-1], p + off);
         }
         *seen = c;
         return -1;
@@ -235,6 +277,14 @@ namespace db {
             case 0x06: case 0x0a: *out = grav_any_null(); return 0;
             default: return t;
         }
+    }
+
+    /* The value at `off` as a whole number, when it is an int32 or an int64: whether it is. */
+    static int grav_bson_whole(const grav_u8* p, int off, long long* out) {
+        const grav_u8* v = p + grav_bson_val(p, off);
+        if (p[off] == 0x10) { *out = (int32_t)grav_bson_r32(v); return 1; }
+        if (p[off] == 0x12) { *out = (long long)grav_bson_r64(v); return 1; }
+        return 0;
     }
 
     /* ── writing: a document's bytes in malloc'd memory; cap 0 means they are not its own ── */
@@ -309,6 +359,32 @@ namespace db {
             case GRAV_ANY_FN: return -4;
             default: return 0;
         }
+    }
+
+    /* Adds a[from..count) as the elements of an array, named by their numbers: how far it came,
+       which is short of `count` at one that is an object, or cannot be written. */
+    static int grav_bson_list(grav_u8** p, int* n, int* cap, const GravAny* a, int from, int count) {
+        char key[12];
+        for (int i = from; i < count; i++) {
+            char* k = key + sizeof key;
+            int x = i;
+            do *--k = (char)('0' + x % 10); while (x /= 10);
+            if (grav_bson_put(p, n, cap, -1, k, (int)(key + sizeof key - k), a[i]) != 1) return i;
+        }
+        return count;
+    }
+    /* Sets the fields that the pairs v[2 * from..2 * count) name and hold: how far it came, which is short
+       of `count` at a pair that takes more (an object, a wrong one), or past 32 fields (those are indexed). */
+    static int grav_bson_pairs(grav_u8** p, int* n, int* cap, const GravAny* v, int from, int count) {
+        for (int i = from; i < count; i++) {
+            if (v[2 * i].tag != GRAV_ANY_STR) return i;
+            const char* key = v[2 * i].v.s;
+            size_t kn = grav_str_len(key);
+            int seen = 0, at = grav_bson_find(*p, *n, key, kn, &seen);
+            if (seen > 32 || !grav_bson_utf8((const grav_u8*)key, (long long)kn)) return i;
+            if (grav_bson_put(p, n, cap, at, key, (int)kn, v[2 * i + 1]) != 1) return i;
+        }
+        return count;
     }
 
     /* An index of a document's fields for set() on one with many: field offsets by the
@@ -885,7 +961,10 @@ namespace db {
         // Field `key` as a whole number (0 for null and nothing; text is parsed; ValueError
         // when it is not a number, or a decimal with a fraction).
         fn getInt(key: string) -> long {
-            let v = self.get(key);
+            let off = self.find(key);
+            let whole = 0 as long;
+            if (off < 0 || %{ grav_bson_whole(self->p, off, &whole) %} as bool) { return whole; }
+            let v = self.__valueAt(off);
             if (v == null) { return 0; }
             if (v is long) { return v as long; }
             if (v is float) {
@@ -909,7 +988,10 @@ namespace db {
         }
         // Field `key` as a float (0 for null and nothing).
         fn getFloat(key: string) -> float {
-            let v = self.get(key);
+            let off = self.find(key);
+            if (off < 0) { return 0.0; }
+            if (%{ self->p[off] == 0x01 %} as bool) { return %{ grav_bson_rd(self->p + grav_bson_val(self->p, off)) %} as float; }
+            let v = self.__valueAt(off);
             if (v == null) { return 0.0; }
             if (v is float) { return v as float; }
             if (v is long) { return (v as long) as float; }
@@ -1076,8 +1158,19 @@ namespace db {
         fn clear() { self.reset(); }
         // Sets every field of `other` in this one.
         fn setAll(other: BsonDocument) -> BsonDocument {
-            let from = other == self ? other.copy() : other;
-            for ((k, v) in from) { self.set(k, v); }
+            let from = %{ other == self %} as bool ? other.copy() : other;
+            let end = from.__size() - 1;
+            let p = from.__data();
+            if (end > 4) { self.own(); }
+            let off = 4;
+            while (off < end) {                                      // (as they are, not decoded: an int64 stays one)
+                let key = from.__keyAt(off);
+                let v = %{ grav_bson_val(p, off) %} as int;
+                let len = %{ (int)grav_bson_vlen(p[off], p + v) %} as int;
+                self.raw(self.place(key), key, %{ (int)p[off] %} as int, %{ p + v %} as byte*, len);
+                off = v + len;
+            }
+            if (from.deep > self.deep) { self.deep = from.deep; }
             return self;
         }
         // A copy that changes on its own.
@@ -1113,8 +1206,9 @@ namespace db {
             }
             if (value is BsonDocument) { self.embed(at, key, 0x03, value as BsonDocument); return; }
             if (value is ObjectId) {
-                let id = (value as ObjectId).toBytes();
-                self.raw(at, key, 0x07, id.rawData(), 12);
+                let id = value as ObjectId;
+                %{ grav_u8 grav_b[12]; grav_oid_put(grav_b, id->hi, id->lo); %};
+                self.raw(at, key, 0x07, %{ grav_b %} as byte*, 12);
                 return;
             }
             if (value is DateTime) {
@@ -1154,7 +1248,14 @@ namespace db {
         // The elements as the fields "0", "1", ... of a document, as BSON has arrays.
         static fn listOf(items: Array<any>) -> BsonDocument {
             let d = new BsonDocument();
-            for (i, v in items) { d.put(-1, "${i}", v); }
+            let n = items.size();
+            let i = 0;
+            while (true) {
+                i = %{ grav_bson_list(&d->p, &d->n, &d->cap, (const GravAny*)items->data, i, n) %} as int;   // the plain values, in C
+                if (i >= n) { return d; }
+                d.put(-1, "${i}", items[i]);
+                i += 1;
+            }
             return d;
         }
         private fn raw(at: int, key: string, type: int, data: byte*, len: int) {
@@ -1242,11 +1343,14 @@ namespace db {
         private version: int
         constructor(d: BsonDocument) { self.d = d; self.version = d.__version(); }
         public fn hasNext() -> bool {
-            if (self.d.__version() != self.version) { throw new StateError("the document changed while its fields were being walked"); }
-            return self.off < self.d.__size() - 1;
+            if (%{ self->d->version != self->version %} as bool) { throw new StateError("the document changed while its fields were being walked"); }
+            return %{ self->off < self->d->n - 1 %} as bool;
         }
         public fn next() -> Entry<string, any> {
-            if (!self.hasNext()) { throw new StateError("no more fields"); }
+            if (%{ self->d->version != self->version || self->off >= self->d->n - 1 %} as bool) {
+                self.hasNext();                                          // (throws, when it has changed)
+                throw new StateError("no more fields");
+            }
             let at = self.off;
             self.off = self.d.__next(at);
             return Entry<string, any> { first: self.d.__keyAt(at), second: self.d.__valueAt(at) };
@@ -1403,10 +1507,14 @@ namespace db {
         let n = pairs.length;
         if (n % 2 != 0) { throw new ValueError("bson() takes names and values in turn, not ${n} arguments"); }
         let d = new BsonDocument();
-        for (i in 0..n / 2) {
+        let i = 0;
+        while (true) {
+            if (i <= 32) { i = %{ grav_bson_pairs(&d->p, &d->n, &d->cap, (const GravAny*)pairs, i, n / 2) %} as int; }   // the plain ones, in C
+            if (i >= n / 2) { break; }
             let k = pairs[2 * i];
             if (!(k is string)) { throw new ValueError("bson(): argument ${2 * i + 1} should be a field's name, not ${k}"); }
             d.set(k as string, pairs[2 * i + 1]);
+            i += 1;
         }
         return d;
     }
