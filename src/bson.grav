@@ -1,0 +1,1413 @@
+// bson.grav — BSON, the binary form of MongoDB's documents (bsonspec.org), and
+// Extended JSON v2, its text form.
+//
+//   let d = bson("name", "Ada", "born", DateTime.now(), "tags", bsonArray("math", "engines"))
+//   d.set("address", bson("city", "London"))
+//   print(d.getString("name") + " " + d.path("address.city") as string)
+//   let bytes = Bson.encode(d)                       // and Bson.decode(bytes)
+//   print(d.toString())                              // Extended JSON; Bson.parse(text) reads it
+//
+// A BsonDocument is its BSON bytes: fields are read from them when asked for, so
+// reading a document in is checking it once, and writing it out is copying it.
+// Its fields keep their order. It is a value: a document put in another, or got
+// from one, is a copy, and changing it does not change the other.
+//
+// Values go in and come out as `any`:
+//   double <-> float               string <-> string             bool <-> bool
+//   int32, int64 <-> int, long     null <-> null                 array <-> Array<any>
+//   document <-> BsonDocument      UTC datetime <-> DateTime (to the millisecond)
+//   binary <-> Bytes (subtype 0), BsonBinary (any other)         ObjectId <-> ObjectId
+//   regex <-> BsonRegex            timestamp <-> BsonTimestamp   decimal128 <-> Decimal128
+//   min and max key <-> BsonMinKey, BsonMaxKey                   JavaScript <-> BsonCode
+// A whole number goes in as an int32 when it fits one, else as an int64 (BsonLong and
+// setLong make an int64 of any). A Decimal goes in as a decimal128, any other
+// Array<T> as an array, a HashMap<string, T> as a document (in the map's order, which is
+// not that of its insertions), a JsonValue as what it says in Extended JSON.
+//
+// Decoding checks everything: every length, that texts are UTF-8 and hold no NUL (BSON
+// allows one inside a string; Grav's strings cannot hold it), booleans, nesting (at most
+// 200 deep, as the server) and that nothing follows the document. What is wrong is a
+// ValueError that says what and where.
+import "std"
+
+namespace db {
+
+    %{
+    #include <fcntl.h>
+    #include <limits.h>
+    #include <math.h>
+    #include <pthread.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <time.h>
+    #include <unistd.h>
+    enum { GRAV_BSON_DEPTH = 200 };                    /* the server's own limit */
+    typedef unsigned char grav_u8;
+
+    static inline uint32_t grav_bson_r32(const grav_u8* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+    static inline uint64_t grav_bson_r64(const grav_u8* p) { return (uint64_t)grav_bson_r32(p) | (uint64_t)grav_bson_r32(p + 4) << 32; }
+    static inline void grav_bson_w32(grav_u8* p, uint32_t v) { p[0] = (grav_u8)v; p[1] = (grav_u8)(v >> 8); p[2] = (grav_u8)(v >> 16); p[3] = (grav_u8)(v >> 24); }
+    static inline void grav_bson_w64(grav_u8* p, uint64_t v) { grav_bson_w32(p, (uint32_t)v); grav_bson_w32(p + 4, (uint32_t)(v >> 32)); }
+    static double grav_bson_rd(const grav_u8* p) { uint64_t b = grav_bson_r64(p); double d; memcpy(&d, &b, 8); return d; }
+
+    /* Whether s[0..n) is UTF-8 (no overlong forms, no surrogates). */
+    static int grav_bson_utf8(const grav_u8* s, long long n) {
+        long long i = 0;
+        for (;;) {
+            while (i + 8 <= n) { uint64_t w; memcpy(&w, s + i, 8); if (w & 0x8080808080808080ULL) break; i += 8; }
+            while (i < n && s[i] < 0x80) i++;
+            if (i >= n) return 1;
+            int c = s[i];
+            if (c < 0xc2 || c > 0xf4) return 0;
+            int k = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+            if (n - i <= k) return 0;
+            int d = s[i + 1];
+            if ((d & 0xc0) != 0x80) return 0;
+            if ((c == 0xe0 && d < 0xa0) || (c == 0xed && d > 0x9f) || (c == 0xf0 && d < 0x90) || (c == 0xf4 && d > 0x8f)) return 0;
+            for (int j = 2; j <= k; j++) if ((s[i + j] & 0xc0) != 0x80) return 0;
+            i += k + 1;
+        }
+    }
+
+    /* ── checking ── */
+
+    /* The length of the text at p[pos..end) up to its NUL, or -1 with *err. */
+    static long long grav_bson_ccheck(const grav_u8* p, long long pos, long long end, const char* what, const char** err) {
+        const grav_u8* z = pos < end ? (const grav_u8*)memchr(p + pos, 0, (size_t)(end - pos)) : 0;
+        if (!z) { *err = what; return -1; }
+        long long n = z - (p + pos);
+        if (!grav_bson_utf8(p + pos, n)) { *err = "text that is not UTF-8"; return -1; }
+        return n;
+    }
+    /* A string value at p[pos..end): the bytes it takes, or -1 with *err. */
+    static long long grav_bson_scheck(const grav_u8* p, long long pos, long long end, const char** err) {
+        if (end - pos < 5) { *err = "a string that ends too soon"; return -1; }
+        long long n = (int32_t)grav_bson_r32(p + pos);
+        if (n < 1 || n > end - pos - 4) { *err = "a string with a bad length"; return -1; }
+        const grav_u8* s = p + pos + 4;
+        if (s[n - 1] != 0) { *err = "a string without its ending NUL"; return -1; }
+        if (memchr(s, 0, (size_t)n - 1)) { *err = "a NUL inside a string"; return -1; }
+        if (!grav_bson_utf8(s, n - 1)) { *err = "text that is not UTF-8"; return -1; }
+        return 4 + n;
+    }
+    /* Checks the one document that p[0..n) must be: how deep it nests (1: not at
+       all), or -1 with *err and *at. Reads nothing outside p[0..n), allocates nothing. */
+    static int grav_bson_check(const grav_u8* p, long long n, const char** err, long long* at) {
+        long long ends[GRAV_BSON_DEPTH];
+        int sp = 0, most = 0;
+        long long pos = 0, limit = n;
+        #define GRAV_BSON_BAD(m) do { *err = (m); *at = pos; return -1; } while (0)
+    enter:
+        if (sp == GRAV_BSON_DEPTH) GRAV_BSON_BAD("nesting deeper than 200");
+        if (limit - pos < 5) GRAV_BSON_BAD("a document that ends too soon");
+        {
+            long long len = (int32_t)grav_bson_r32(p + pos);
+            if (len < 5 || len > limit - pos) GRAV_BSON_BAD("a document with a bad length");
+            if (sp == 0 && len != n) GRAV_BSON_BAD("bytes after the document");
+            if (p[pos + len - 1] != 0) GRAV_BSON_BAD("a document without its ending NUL");
+            ends[sp++] = pos + len - 1;
+            if (sp > most) most = sp;
+            pos += 4;
+        }
+        while (sp) {
+            long long end = ends[sp - 1];
+            if (pos == end) { pos++; sp--; continue; }
+            int type = p[pos];
+            if (!type) GRAV_BSON_BAD("a document that ends before its length says");
+            long long k = grav_bson_ccheck(p, pos + 1, end, "a field name without its ending NUL", err);
+            if (k < 0) { *at = pos + 1; return -1; }
+            pos += k + 2;
+            long long room = end - pos, take = 0;
+            switch (type) {
+                case 0x01: case 0x09: case 0x11: case 0x12: take = 8; break;
+                case 0x02: case 0x0d: case 0x0e:
+                    take = grav_bson_scheck(p, pos, end, err);
+                    if (take < 0) { *at = pos; return -1; }
+                    break;
+                case 0x03: case 0x04: limit = end; goto enter;
+                case 0x05: {
+                    if (room < 5) GRAV_BSON_BAD("a binary that ends too soon");
+                    long long b = (int32_t)grav_bson_r32(p + pos);
+                    if (b < 0 || b > room - 5) GRAV_BSON_BAD("a binary with a bad length");
+                    if (p[pos + 4] == 2 && (b < 4 || (int32_t)grav_bson_r32(p + pos + 5) != b - 4)) GRAV_BSON_BAD("a binary with a bad length");
+                    take = 5 + b;
+                    break;
+                }
+                case 0x06: case 0x0a: case 0x7f: case 0xff: break;
+                case 0x07: take = 12; break;
+                case 0x08:
+                    take = 1;
+                    if (room >= 1 && p[pos] > 1) GRAV_BSON_BAD("a bool that is neither 0 nor 1");
+                    break;
+                case 0x0b: {
+                    long long a = grav_bson_ccheck(p, pos, end, "a regex without its ending NUL", err);
+                    long long b = a < 0 ? -1 : grav_bson_ccheck(p, pos + a + 1, end, "a regex without its ending NUL", err);
+                    if (b < 0) { *at = pos; return -1; }
+                    take = a + b + 2;
+                    break;
+                }
+                case 0x0c:
+                    take = grav_bson_scheck(p, pos, end, err);
+                    if (take < 0) { *at = pos; return -1; }
+                    take += 12;
+                    break;
+                case 0x0f: {                           /* code with its scope: length, string, document */
+                    if (room < 14) GRAV_BSON_BAD("code that ends too soon");
+                    long long all = (int32_t)grav_bson_r32(p + pos);
+                    if (all < 14 || all > room) GRAV_BSON_BAD("code with a bad length");
+                    long long s = grav_bson_scheck(p, pos + 4, pos + all, err);
+                    if (s < 0) { *at = pos + 4; return -1; }
+                    long long d = pos + 4 + s;
+                    if (pos + all - d < 5 || (int32_t)grav_bson_r32(p + d) != pos + all - d) GRAV_BSON_BAD("code with a bad length");
+                    limit = pos + all;
+                    pos = d;
+                    goto enter;
+                }
+                case 0x10: take = 4; break;
+                case 0x13: take = 16; break;
+                default: pos -= k + 2; GRAV_BSON_BAD("a field of an unknown type");
+            }
+            if (take > room) GRAV_BSON_BAD("a value that ends too soon");
+            pos += take;
+        }
+        #undef GRAV_BSON_BAD
+        return most;
+    }
+
+    /* ── reading what was checked (or written here) ── */
+
+    static const grav_u8 grav_bson_none[5] = { 5, 0, 0, 0, 0 };
+    /* The bytes a value of `type` at v takes. */
+    static inline long long grav_bson_vlen(int type, const grav_u8* v) {
+        switch (type) {
+            case 0x01: case 0x09: case 0x11: case 0x12: return 8;
+            case 0x02: case 0x0d: case 0x0e: return 4 + (long long)grav_bson_r32(v);
+            case 0x03: case 0x04: case 0x0f: return grav_bson_r32(v);
+            case 0x05: return 5 + (long long)grav_bson_r32(v);
+            case 0x07: return 12;
+            case 0x08: return 1;
+            case 0x0b: { long long a = (long long)strlen((const char*)v) + 1; return a + (long long)strlen((const char*)v + a) + 1; }
+            case 0x0c: return 16 + (long long)grav_bson_r32(v);
+            case 0x10: return 4;
+            case 0x13: return 16;
+            default: return 0;
+        }
+    }
+    /* Fields are named by the offset of their type byte; the first is at 4, and the one at n - 1 is no field. */
+    static inline int grav_bson_val(const grav_u8* p, int off) { return off + 2 + (int)strlen((const char*)p + off + 1); }
+    static inline int grav_bson_next(const grav_u8* p, int off) { int v = grav_bson_val(p, off); return v + (int)grav_bson_vlen(p[off], p + v); }
+    /* Where field `key` is, or -1; *seen counts the fields passed. */
+    static int grav_bson_find(const grav_u8* p, int n, const char* key, size_t kn, int* seen) {
+        int c = 0;
+        for (int off = 4; off < n - 1; c++) {
+            const char* k = (const char*)p + off + 1;
+            size_t l = strlen(k);
+            if (l == kn && !memcmp(k, key, kn)) { *seen = c; return off; }
+            off += 2 + (int)l;
+            off += (int)grav_bson_vlen(((const grav_u8*)k)[-1], p + off);
+        }
+        *seen = c;
+        return -1;
+    }
+    static int grav_bson_count(const grav_u8* p, int n) {
+        int c = 0;
+        for (int off = 4; off < n - 1; off = grav_bson_next(p, off)) c++;
+        return c;
+    }
+    static const char* grav_bson_str(const grav_u8* s, long long n) {
+        char* o = grav_str_new((size_t)n);
+        memcpy(o, s, (size_t)n);
+        o[n] = 0;
+        return o;
+    }
+    /* A value that needs no object, as an `any` (borrowed by the caller), or its type (> 0). */
+    static int grav_bson_get(const grav_u8* p, int off, GravAny* out) {
+        int t = p[off];
+        const grav_u8* v = p + grav_bson_val(p, off);
+        switch (t) {
+            case 0x01: *out = grav_any_float(grav_bson_rd(v)); return 0;
+            case 0x02: case 0x0e: *out = grav_any_autorelease(grav_any_str(grav_bson_str(v + 4, (long long)grav_bson_r32(v) - 1))); return 0;
+            case 0x08: *out = grav_any_bool(*v != 0); return 0;
+            case 0x10: *out = grav_any_int((int32_t)grav_bson_r32(v)); return 0;
+            case 0x12: *out = grav_any_int((long long)grav_bson_r64(v)); return 0;
+            case 0x06: case 0x0a: *out = grav_any_null(); return 0;
+            default: return t;
+        }
+    }
+
+    /* ── writing: a document's bytes in malloc'd memory; cap 0 means they are not its own ── */
+
+    /* Makes p[0..n) its own, with room for `need`: 0 when that is past 2 GiB. */
+    static int grav_bson_room(grav_u8** p, int n, int* cap, long long need) {
+        if (need > INT_MAX) return 0;
+        if (need <= *cap) return 1;
+        long long c = *cap ? (long long)*cap * 2 : 128;
+        while (c < need || c < n) c *= 2;
+        if (c > INT_MAX) c = INT_MAX;
+        grav_u8* b = (grav_u8*)realloc(*cap ? *p : 0, (size_t)c);
+        if (!b) abort();
+        if (!*cap) memcpy(b, *p, (size_t)n);
+        *p = b; *cap = (int)c;
+        return 1;
+    }
+    /* Gives field `key` a value of `type` and `vn` bytes, in place of the one at `at` (-1: a
+       new field at the end): where to write them, or 0 when the document would pass 2 GiB. */
+    static grav_u8* grav_bson_slot(grav_u8** p, int* n, int* cap, int at, const char* key, int kn, int type, long long vn) {
+        if (at < 0) {
+            long long need = (long long)*n + 2 + kn + vn;
+            if (!grav_bson_room(p, *n, cap, need)) return 0;
+            grav_u8* q = *p + *n - 1;
+            *q = (grav_u8)type;
+            memcpy(q + 1, key, (size_t)kn);
+            q[1 + kn] = 0;
+            *n = (int)need;
+            (*p)[need - 1] = 0;
+            grav_bson_w32(*p, (uint32_t)need);
+            return q + 2 + kn;
+        }
+        int v = at + 2 + kn;
+        long long old = grav_bson_vlen((*p)[at], *p + v), need = *n + vn - old;
+        if (!grav_bson_room(p, *n, cap, need > *n ? need : *n)) return 0;
+        if (vn != old) memmove(*p + v + vn, *p + v + old, (size_t)(*n - v - old));
+        (*p)[at] = (grav_u8)type;
+        *n = (int)need;
+        grav_bson_w32(*p, (uint32_t)need);
+        return *p + v;
+    }
+    /* Writes a value that is not an object: 1; 0 for an object; or what is wrong with it. */
+    static int grav_bson_put(grav_u8** p, int* n, int* cap, int at, const char* key, int kn, GravAny a) {
+        grav_u8* q;
+        switch (a.tag) {
+            case GRAV_ANY_NULL: return grav_bson_slot(p, n, cap, at, key, kn, 0x0a, 0) ? 1 : -1;
+            case GRAV_ANY_UINT: if (a.v.u > (unsigned long long)LLONG_MAX) return -2;   /* fall through */
+            case GRAV_ANY_INT: case GRAV_ANY_ENUM: {
+                int small = a.v.i >= INT_MIN && a.v.i <= INT_MAX;
+                if (!(q = grav_bson_slot(p, n, cap, at, key, kn, small ? 0x10 : 0x12, small ? 4 : 8))) return -1;
+                if (small) grav_bson_w32(q, (uint32_t)a.v.i); else grav_bson_w64(q, (uint64_t)a.v.i);
+                return 1;
+            }
+            case GRAV_ANY_FLOAT: {
+                uint64_t b; memcpy(&b, &a.v.f, 8);
+                if (!(q = grav_bson_slot(p, n, cap, at, key, kn, 0x01, 8))) return -1;
+                grav_bson_w64(q, b);
+                return 1;
+            }
+            case GRAV_ANY_BOOL:
+                if (!(q = grav_bson_slot(p, n, cap, at, key, kn, 0x08, 1))) return -1;
+                *q = a.v.b ? 1 : 0;
+                return 1;
+            case GRAV_ANY_STR: {
+                long long l = grav_str_len(a.v.s);
+                if (!grav_bson_utf8((const grav_u8*)a.v.s, l)) return -3;
+                if (!(q = grav_bson_slot(p, n, cap, at, key, kn, 0x02, 5 + l))) return -1;
+                grav_bson_w32(q, (uint32_t)l + 1);
+                memcpy(q + 4, a.v.s, (size_t)l + 1);
+                return 1;
+            }
+            case GRAV_ANY_FN: return -4;
+            default: return 0;
+        }
+    }
+
+    /* An index of a document's fields for set() on one with many: field offsets by the
+       hash of their names, open addressing, 0 for none (no field is at 0). */
+    static uint32_t grav_bson_hash(const char* k, size_t n) {
+        uint32_t h = 2166136261u;
+        for (size_t i = 0; i < n; i++) h = (h ^ (grav_u8)k[i]) * 16777619u;
+        return h ^ h >> 15;
+    }
+    /* The place of `key` in the index: its field's, or the empty one to put it in. */
+    static int* grav_bson_iplace(int* idx, int icap, const grav_u8* p, const char* key, size_t kn) {
+        uint32_t i = grav_bson_hash(key, kn) & (uint32_t)(icap - 1);
+        while (idx[i]) {
+            const char* k = (const char*)p + idx[i] + 1;
+            if (!strncmp(k, key, kn) && !k[kn]) break;
+            i = (i + 1) & (uint32_t)(icap - 1);
+        }
+        return idx + i;
+    }
+    static int* grav_bson_ibuild(const grav_u8* p, int n, int count, int* icap) {
+        int cap = 128;
+        while (cap < count * 3) cap *= 2;
+        int* idx = (int*)calloc((size_t)cap, sizeof(int));
+        if (!idx) abort();
+        for (int off = 4; off < n - 1; off = grav_bson_next(p, off)) {
+            const char* k = (const char*)p + off + 1;
+            int* at = grav_bson_iplace(idx, cap, p, k, strlen(k));
+            if (!*at) *at = off;                       /* (of a repeated name, the first counts) */
+        }
+        *icap = cap;
+        return idx;
+    }
+
+    /* ── decimal128 (IEEE 754-2008, binary integer significand) ── */
+
+    /* v (128 bits, most significant word first) divided by 10^9 in place: the remainder. */
+    static uint32_t grav_d128_div9(uint32_t v[4]) {
+        uint64_t r = 0;
+        for (int i = 0; i < 4; i++) { r = r << 32 | v[i]; v[i] = (uint32_t)(r / 1000000000u); r %= 1000000000u; }
+        return (uint32_t)r;
+    }
+    static const char* grav_d128_text(uint64_t hi, uint64_t lo) {
+        char out[64];
+        int o = 0, neg = (int)(hi >> 63);
+        if ((hi >> 58 & 31) == 31) return grav_strdup("NaN");
+        if ((hi >> 58 & 31) == 30) return grav_strdup(neg ? "-Infinity" : "Infinity");
+        int big = (hi >> 61 & 3) == 3;                 /* (its significand is past 34 digits: read as 0) */
+        int e = (int)(big ? hi >> 47 & 0x3fff : hi >> 49 & 0x3fff) - 6176;
+        uint64_t h = big ? 0 : hi & 0x1ffffffffffffULL, l = big ? 0 : lo;
+        if (h > 0x1ed09bead87c0ULL || (h == 0x1ed09bead87c0ULL && l > 0x378d8e63ffffffffULL)) h = l = 0;
+        uint32_t v[4] = { (uint32_t)(h >> 32), (uint32_t)h, (uint32_t)(l >> 32), (uint32_t)l };
+        char d[40];
+        for (int i = 3; i >= 0; i--) { char x[12]; snprintf(x, sizeof x, "%09u", grav_d128_div9(v)); memcpy(d + i * 9, x, 9); }
+        d[36] = 0;
+        int z = 0;
+        while (z < 35 && d[z] == '0') z++;
+        const char* s = d + z;
+        int k = 36 - z, adj = e + k - 1;               /* k digits */
+        if (neg) out[o++] = '-';
+        if (e > 0 || adj < -6) {
+            out[o++] = s[0];
+            if (k > 1) { out[o++] = '.'; memcpy(out + o, s + 1, (size_t)k - 1); o += k - 1; }
+            snprintf(out + o, 12, "E%+d", adj);
+        } else {
+            int point = k + e;                         /* digits before the point */
+            if (point <= 0) { out[o++] = '0'; if (e < 0) out[o++] = '.'; for (; point < 0; point++) out[o++] = '0'; memcpy(out + o, s, (size_t)k); o += k; }
+            else {
+                memcpy(out + o, s, (size_t)point); o += point;
+                if (point < k) { out[o++] = '.'; memcpy(out + o, s + point, (size_t)(k - point)); o += k - point; }
+            }
+            out[o] = 0;
+        }
+        return grav_strdup(out);
+    }
+    static int grav_d128_word(const char* s, const char* w) {
+        for (; *w; s++, w++) if ((*s | 32) != *w) return 0;
+        return !*s;
+    }
+    /* 0, or what is wrong with it: 1 not a number, 2 more than 34 digits, 3 out of range. */
+    static int grav_d128_parse(const char* s, uint64_t* hi, uint64_t* lo) {
+        int neg = *s == '-';
+        if (*s == '-' || *s == '+') s++;
+        uint64_t sign = neg ? 1ULL << 63 : 0;
+        *lo = 0;
+        if (grav_d128_word(s, "nan")) { *hi = 0x7c00000000000000ULL; return 0; }
+        if (grav_d128_word(s, "inf") || grav_d128_word(s, "infinity")) { *hi = sign | 0x7800000000000000ULL; return 0; }
+        char d[34];
+        int k = 0, any = 0, point = 0;
+        long long e = 0, zeros = 0;                    /* zeros: held back until a digit follows them */
+        for (; (*s >= '0' && *s <= '9') || (*s == '.' && !point); s++) {
+            if (*s == '.') { point = 1; continue; }
+            any = 1;
+            if (point) e--;
+            if (*s == '0') { if (k) zeros++; continue; }
+            if (k + zeros >= 34) return 2;
+            for (; zeros; zeros--) d[k++] = '0';
+            d[k++] = *s;
+        }
+        if (!any) return 1;
+        if (*s == 'e' || *s == 'E') {
+            s++;
+            int en = *s == '-';
+            if (*s == '-' || *s == '+') s++;
+            if (*s < '0' || *s > '9') return 1;
+            long long x = 0;
+            for (; *s >= '0' && *s <= '9'; s++) if (x < 1000000000) x = x * 10 + (*s - '0');
+            e += en ? -x : x;
+        }
+        if (*s) return 1;
+        if (!k) { e = e < -6176 ? -6176 : e > 6111 ? 6111 : e; }    /* a zero keeps its exponent, as far as that goes */
+        else {
+            while (zeros && k < 34 && !(e < -6176)) { d[k++] = '0'; zeros--; }   /* 1.50 stays 1.50 */
+            e += zeros;
+            while (e < -6176 && k > 1 && d[k - 1] == '0') { k--; e++; }
+            while (e > 6111 && k < 34) { d[k++] = '0'; e--; }
+            if (e < -6176 || e > 6111) return 3;
+        }
+        uint32_t v[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < k; i++) {
+            uint64_t c = (uint64_t)(d[i] - '0');
+            for (int j = 3; j >= 0; j--) { c += (uint64_t)v[j] * 10; v[j] = (uint32_t)c; c >>= 32; }
+        }
+        *hi = sign | (uint64_t)(e + 6176) << 49 | (uint64_t)v[0] << 32 | v[1];
+        *lo = (uint64_t)v[2] << 32 | v[3];
+        return 0;
+    }
+
+    /* ── ObjectIds: seconds, 5 random bytes of the process, a counter ── */
+
+    static pthread_mutex_t grav_oid_lock = PTHREAD_MUTEX_INITIALIZER;
+    static int grav_oid_pid = -1;
+    static grav_u8 grav_oid_rand[8];
+    static uint32_t grav_oid_count;
+    static int grav_oid_new(grav_u8 out[12]) {
+        uint32_t t = (uint32_t)time(0);
+        int ok = 1;
+        pthread_mutex_lock(&grav_oid_lock);
+        if (grav_oid_pid != (int)getpid()) {           /* (a forked child draws its own) */
+            int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            ok = fd >= 0 && read(fd, grav_oid_rand, 8) == 8;
+            if (fd >= 0) close(fd);
+            if (ok) { grav_oid_pid = (int)getpid(); grav_oid_count = (uint32_t)grav_oid_rand[5] << 16 | (uint32_t)grav_oid_rand[6] << 8 | grav_oid_rand[7]; }
+        }
+        uint32_t c = grav_oid_count++;
+        memcpy(out + 4, grav_oid_rand, 5);
+        pthread_mutex_unlock(&grav_oid_lock);
+        out[0] = (grav_u8)(t >> 24); out[1] = (grav_u8)(t >> 16); out[2] = (grav_u8)(t >> 8); out[3] = (grav_u8)t;
+        out[9] = (grav_u8)(c >> 16); out[10] = (grav_u8)(c >> 8); out[11] = (grav_u8)c;
+        return ok;
+    }
+    static inline uint64_t grav_oid_hi(const grav_u8* p) { uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | p[i]; return v; }
+    static inline uint32_t grav_oid_lo(const grav_u8* p) { uint32_t v = 0; for (int i = 8; i < 12; i++) v = v << 8 | p[i]; return v; }
+    static inline void grav_oid_put(grav_u8* p, uint64_t hi, uint32_t lo) {
+        for (int i = 7; i >= 0; i--) { p[i] = (grav_u8)hi; hi >>= 8; }
+        for (int i = 11; i >= 8; i--) { p[i] = (grav_u8)lo; lo >>= 8; }
+    }
+
+    /* ── Extended JSON text ── */
+
+    typedef struct { char* s; size_t n, cap; } GravBsonOut;
+    static void grav_bson_o(GravBsonOut* o, const char* s, size_t n) {
+        if (o->n + n + 1 > o->cap) {
+            size_t c = o->cap ? o->cap : 256;
+            while (c < o->n + n + 1) c *= 2;
+            o->s = (char*)realloc(o->s, c);
+            if (!o->s) abort();
+            o->cap = c;
+        }
+        memcpy(o->s + o->n, s, n);
+        o->n += n;
+        o->s[o->n] = 0;
+    }
+    static void grav_bson_os(GravBsonOut* o, const char* s) { grav_bson_o(o, s, strlen(s)); }
+    static void grav_bson_oq(GravBsonOut* o, const char* s) {
+        grav_bson_o(o, "\"", 1);
+        const char* from = s;
+        for (; *s; s++) {
+            grav_u8 c = (grav_u8)*s;
+            if (c >= 32 && c != '"' && c != '\\') continue;
+            char e[8];
+            if (c == '"' || c == '\\') { e[0] = '\\'; e[1] = (char)c; e[2] = 0; }
+            else if (c == '\n') strcpy(e, "\\n"); else if (c == '\t') strcpy(e, "\\t"); else if (c == '\r') strcpy(e, "\\r");
+            else snprintf(e, sizeof e, "\\u%04x", c);
+            grav_bson_o(o, from, (size_t)(s - from));
+            grav_bson_os(o, e);
+            from = s + 1;
+        }
+        grav_bson_o(o, from, (size_t)(s - from));
+        grav_bson_o(o, "\"", 1);
+    }
+    static void grav_bson_ob64(GravBsonOut* o, const grav_u8* p, long long n) {
+        static const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (long long i = 0; i < n; i += 3) {
+            uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+            char c[4] = { a[v >> 18], a[v >> 12 & 63], i + 1 < n ? a[v >> 6 & 63] : '=', i + 2 < n ? a[v & 63] : '=' };
+            grav_bson_o(o, c, 4);
+        }
+    }
+    static void grav_bson_ohex(GravBsonOut* o, const grav_u8* p) { char h[25]; for (int i = 0; i < 12; i++) snprintf(h + 2 * i, 3, "%02x", p[i]); grav_bson_o(o, h, 24); }
+    /* The shortest text that reads back as d, always with a point or an exponent. */
+    static void grav_bson_dtext(double d, char out[40]) {
+        if (isnan(d)) { strcpy(out, "NaN"); return; }
+        if (isinf(d)) { strcpy(out, d > 0 ? "Infinity" : "-Infinity"); return; }
+        for (int k = 15; k <= 17; k++) { snprintf(out, 32, "%.*g", k, d); if (strtod(out, 0) == d) break; }
+        if (!strpbrk(out, ".e")) strcat(out, ".0");
+    }
+    /* A UTC datetime in the years 1970 to 9999 as ISO 8601. */
+    static void grav_bson_iso(long long ms, char out[40]) {
+        long long days = ms / 86400000, r = ms % 86400000;
+        long long z = days + 719468, era = z / 146097, doe = z - era * 146097;
+        long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+        int day = (int)(doy - (153 * mp + 2) / 5 + 1), mon = (int)(mp < 10 ? mp + 3 : mp - 9), y = (int)(yoe + era * 400 + (mon <= 2));
+        int k = snprintf(out, 40, "%04d-%02d-%02dT%02d:%02d:%02d", y, mon, day, (int)(r / 3600000), (int)(r / 60000 % 60), (int)(r / 1000 % 60));
+        if (r % 1000) k += snprintf(out + k, (size_t)(40 - k), ".%03d", (int)(r % 1000));
+        strcpy(out + k, "Z");
+    }
+    static void grav_bson_odoc(GravBsonOut* o, const grav_u8* p, int array, int canon);
+    static void grav_bson_oval(GravBsonOut* o, int t, const grav_u8* v, int canon) {
+        char b[80];
+        switch (t) {
+            case 0x01: {
+                double d = grav_bson_rd(v);
+                char x[40];
+                grav_bson_dtext(d, x);
+                if (canon || !isfinite(d)) snprintf(b, sizeof b, "{\"$numberDouble\":\"%s\"}", x); else strcpy(b, x);
+                break;
+            }
+            case 0x02: grav_bson_oq(o, (const char*)v + 4); return;
+            case 0x03: grav_bson_odoc(o, v, 0, canon); return;
+            case 0x04: grav_bson_odoc(o, v, 1, canon); return;
+            case 0x05: {
+                long long n = grav_bson_r32(v), skip = v[4] == 2 ? 4 : 0;
+                grav_bson_os(o, "{\"$binary\":{\"base64\":\"");
+                grav_bson_ob64(o, v + 5 + skip, n - skip);
+                snprintf(b, sizeof b, "\",\"subType\":\"%02x\"}}", v[4]);
+                break;
+            }
+            case 0x06: strcpy(b, "{\"$undefined\":true}"); break;
+            case 0x07: grav_bson_os(o, "{\"$oid\":\""); grav_bson_ohex(o, v); strcpy(b, "\"}"); break;
+            case 0x08: strcpy(b, *v ? "true" : "false"); break;
+            case 0x09: {
+                long long ms = (long long)grav_bson_r64(v);
+                if (!canon && ms >= 0 && ms < 253402300800000LL) { char x[40]; grav_bson_iso(ms, x); snprintf(b, sizeof b, "{\"$date\":\"%s\"}", x); }
+                else snprintf(b, sizeof b, "{\"$date\":{\"$numberLong\":\"%lld\"}}", ms);
+                break;
+            }
+            case 0x0a: strcpy(b, "null"); break;
+            case 0x0b:
+                grav_bson_os(o, "{\"$regularExpression\":{\"pattern\":"); grav_bson_oq(o, (const char*)v);
+                grav_bson_os(o, ",\"options\":"); grav_bson_oq(o, (const char*)v + strlen((const char*)v) + 1);
+                strcpy(b, "}}");
+                break;
+            case 0x0c:
+                grav_bson_os(o, "{\"$dbPointer\":{\"$ref\":"); grav_bson_oq(o, (const char*)v + 4);
+                grav_bson_os(o, ",\"$id\":{\"$oid\":\""); grav_bson_ohex(o, v + 4 + grav_bson_r32(v));
+                strcpy(b, "\"}}}");
+                break;
+            case 0x0d: grav_bson_os(o, "{\"$code\":"); grav_bson_oq(o, (const char*)v + 4); strcpy(b, "}"); break;
+            case 0x0e: grav_bson_os(o, "{\"$symbol\":"); grav_bson_oq(o, (const char*)v + 4); strcpy(b, "}"); break;
+            case 0x0f:
+                grav_bson_os(o, "{\"$code\":"); grav_bson_oq(o, (const char*)v + 8);
+                grav_bson_os(o, ",\"$scope\":"); grav_bson_odoc(o, v + 8 + grav_bson_r32(v + 4), 0, canon);
+                strcpy(b, "}");
+                break;
+            case 0x10: snprintf(b, sizeof b, canon ? "{\"$numberInt\":\"%d\"}" : "%d", (int)(int32_t)grav_bson_r32(v)); break;
+            case 0x11: snprintf(b, sizeof b, "{\"$timestamp\":{\"t\":%u,\"i\":%u}}", grav_bson_r32(v + 4), grav_bson_r32(v)); break;
+            case 0x12: snprintf(b, sizeof b, canon ? "{\"$numberLong\":\"%lld\"}" : "%lld", (long long)grav_bson_r64(v)); break;
+            case 0x13: {
+                const char* x = grav_d128_text(grav_bson_r64(v + 8), grav_bson_r64(v));
+                snprintf(b, sizeof b, "{\"$numberDecimal\":\"%s\"}", x);
+                grav_str_release(x);
+                break;
+            }
+            case 0x7f: strcpy(b, "{\"$maxKey\":1}"); break;
+            default: strcpy(b, "{\"$minKey\":1}"); break;
+        }
+        grav_bson_os(o, b);
+    }
+    static void grav_bson_odoc(GravBsonOut* o, const grav_u8* p, int array, int canon) {
+        int end = (int)grav_bson_r32(p) - 1;
+        grav_bson_o(o, array ? "[" : "{", 1);
+        for (int off = 4; off < end; off = grav_bson_next(p, off)) {
+            if (off > 4) grav_bson_o(o, ",", 1);
+            if (!array) { grav_bson_oq(o, (const char*)p + off + 1); grav_bson_o(o, ":", 1); }
+            grav_bson_oval(o, p[off], p + grav_bson_val(p, off), canon);
+        }
+        grav_bson_o(o, array ? "]" : "}", 1);
+    }
+    static const char* grav_bson_text(const grav_u8* p, int canon) {
+        GravBsonOut o = { 0, 0, 0 };
+        grav_bson_odoc(&o, p, 0, canon);
+        const char* s = grav_bson_str((const grav_u8*)o.s, (long long)o.n);
+        free(o.s);
+        return s;
+    }
+    %}
+
+    // What kind of value a field holds, numbered as in BSON (Missing: there is no such field).
+    enum BsonType {
+        Missing = 0, Double = 1, String = 2, Document = 3, Array = 4, Binary = 5, Undefined = 6, ObjectId = 7, Bool = 8,
+        DateTime = 9, Null = 10, Regex = 11, DbPointer = 12, Code = 13, Symbol = 14, CodeWithScope = 15, Int32 = 16,
+        Timestamp = 17, Int64 = 18, Decimal128 = 19, MaxKey = 127, MinKey = 255
+    }
+
+    // MongoDB's usual `_id`: 12 bytes that differ on every machine, made without asking
+    // the server and rising with time (4 bytes of seconds, 5 random, 3 of a counter).
+    class ObjectId {
+        private hi: ulong                          // its first 8 bytes, and its last 4
+        private lo: uint
+        // A new one.
+        constructor() {
+            if (!(%{ ({ grav_u8 grav_b[12]; int grav_ok = grav_oid_new(grav_b); self->hi = grav_oid_hi(grav_b); self->lo = grav_oid_lo(grav_b); grav_ok; }) %} as bool)) {
+                throw new StateError("no random bytes from /dev/urandom");
+            }
+        }
+        constructor(hi: ulong, lo: uint) { self.hi = hi; self.lo = lo; }
+        // One from its 24 hexadecimal digits (ValueError for anything else).
+        static fn parse(hex: string) -> ObjectId {
+            let id = ObjectId.tryParse(hex);
+            if (id == null) { throw new ValueError("not an ObjectId (24 hexadecimal digits): '" + hex + "'"); }
+            return id;
+        }
+        // The same, or null.
+        static fn tryParse(hex: string) -> ObjectId {
+            if (!ObjectId.isValid(hex)) { return null; }
+            return ObjectId.fromBytes(Bytes.fromHex(hex));
+        }
+        // Whether `hex` is 24 hexadecimal digits.
+        static fn isValid(hex: string) -> bool { return %{ strspn(hex, "0123456789abcdefABCDEF") == 24 && !hex[24] %} as bool; }
+        // One from its 12 bytes.
+        static fn fromBytes(b: Bytes) -> ObjectId {
+            if (b.size() != 12) { throw new ValueError("an ObjectId is 12 bytes, not ${b.size()}"); }
+            let p = b.rawData();
+            return new ObjectId(%{ grav_oid_hi(p) %} as ulong, %{ grav_oid_lo(p) %} as uint);
+        }
+        // When it was made, to the second.
+        fn timestamp() -> DateTime { return DateTime.fromUnix(%{ (long long)(self->hi >> 32) %} as long); }
+        // Its 12 bytes.
+        fn toBytes() -> Bytes {
+            let b = new Bytes(12);
+            %{ grav_u8 grav_b[12]; grav_oid_put(grav_b, self->hi, self->lo); %};
+            b.appendRaw(%{ grav_b %} as byte*, 12);
+            return b;
+        }
+        // Its 24 hexadecimal digits.
+        fn toHex() -> string {
+            return %{ ({ char grav_h[25]; snprintf(grav_h, sizeof grav_h, "%016llx%08x", self->hi, self->lo); grav_strdup(grav_h); }) %} as string;
+        }
+        fn toString() -> string { return self.toHex(); }
+        // -1, 0 or 1, in the order the server sorts them.
+        fn compareTo(o: ObjectId) -> int { return self.hi != o.hi ? (self.hi < o.hi ? -1 : 1) : self.lo == o.lo ? 0 : self.lo < o.lo ? -1 : 1; }
+        fn operator==(o: ObjectId) -> bool { return %{ o != 0 && self->hi == o->hi && self->lo == o->lo %} as bool; }
+        fn operator<(o: ObjectId) -> bool { return self.compareTo(o) < 0; }
+    }
+
+    // Binary data of a given subtype (plain Bytes are subtype 0): 4 is a UUID, 5 an MD5,
+    // 128 and up are the program's own.
+    class BsonBinary {
+        public subtype: int
+        public data: Bytes
+        constructor(data: Bytes, subtype: int) {
+            if (subtype < 0 || subtype > 255) { throw new ValueError("a binary's subtype is 0 to 255, not ${subtype}"); }
+            self.data = data;
+            self.subtype = subtype;
+        }
+        // A UUID ("6ba7b810-9dad-11d1-80b4-00c04fd430c8") as its 16 bytes, subtype 4.
+        static fn uuid(text: string) -> BsonBinary {
+            let hex = Str.replace(text, "-", "");
+            if (hex.length != 32 || !(%{ strspn(hex, "0123456789abcdefABCDEF") == 32 %} as bool)) { throw new ValueError("not a UUID: '" + text + "'"); }
+            return new BsonBinary(Bytes.fromHex(hex), 4);
+        }
+        // The UUID it holds, as text (ValueError when it is not one).
+        fn toUuid() -> string {
+            if (self.data.size() != 16 || (self.subtype != 4 && self.subtype != 3)) { throw new ValueError("not a UUID: subtype ${self.subtype}, ${self.data.size()} bytes"); }
+            let h = self.data.toHex();
+            return h[0..8] + "-" + h[8..12] + "-" + h[12..16] + "-" + h[16..20] + "-" + h[20..32];
+        }
+        fn operator==(o: BsonBinary) -> bool { return %{ o != 0 %} as bool && self.subtype == o.subtype && self.data == o.data; }
+        fn toString() -> string { return "binary(${self.subtype}, " + self.data.toHex() + ")"; }
+    }
+
+    // A regular expression the server matches: `bson("name", new BsonRegex("^ad", "i"))`.
+    class BsonRegex {
+        public pattern: string
+        public options: string                     // in alphabetical order, as BSON has them
+        constructor(pattern: string, options: string = "") {
+            self.pattern = pattern;
+            self.options = %{ ({ char* grav_o = grav_str_new(strlen(options)); size_t grav_n = 0;
+                                 for (int grav_c = 1; grav_c < 256; grav_c++) for (const char* grav_s = options; *grav_s; grav_s++)
+                                     if ((grav_u8)*grav_s == grav_c) grav_o[grav_n++] = (char)grav_c;
+                                 grav_o[grav_n] = 0; (const char*)grav_o; }) %} as string;
+        }
+        fn operator==(o: BsonRegex) -> bool { return %{ o != 0 %} as bool && self.pattern == o.pattern && self.options == o.options; }
+        fn toString() -> string { return "/" + self.pattern + "/" + self.options; }
+    }
+
+    // The timestamps of the server's own log (use DateTime for dates).
+    class BsonTimestamp {
+        public seconds: uint
+        public increment: uint
+        constructor(seconds: uint, increment: uint) { self.seconds = seconds; self.increment = increment; }
+        fn operator==(o: BsonTimestamp) -> bool { return %{ o != 0 %} as bool && self.seconds == o.seconds && self.increment == o.increment; }
+        fn toString() -> string { return "timestamp(${self.seconds}, ${self.increment})"; }
+    }
+
+    // A decimal of up to 34 digits, exactly as MongoDB keeps it: also exponents, NaN and
+    // infinities, which Grav's Decimal does not have.
+    class Decimal128 {
+        public hi: ulong                           // its 128 bits
+        public lo: ulong
+        constructor(hi: ulong, lo: ulong) { self.hi = hi; self.lo = lo; }
+        // "19.90", "-1.5E+300", "NaN", "Infinity" (ValueError for anything else, and for what
+        // would have to be rounded).
+        static fn parse(text: string) -> Decimal128 {
+            let hi: ulong = 0;
+            let lo: ulong = 0;
+            let bad = %{ ({ uint64_t grav_h = 0, grav_l = 0; int grav_r = grav_d128_parse(text, &grav_h, &grav_l); hi = grav_h; lo = grav_l; grav_r; }) %} as int;
+            if (bad != 0) {
+                throw new ValueError(bad == 1 ? "not a decimal number: '" + text + "'" : bad == 2 ? "a Decimal128 holds 34 digits: " + text
+                                     : "outside a Decimal128's range: " + text);
+            }
+            return new Decimal128(hi, lo);
+        }
+        // `d` exactly (ValueError past 34 digits).
+        static fn of(d: Decimal) -> Decimal128 { return Decimal128.parse(d.toString()); }
+        // As a Decimal (ValueError for NaN, infinities, and what is past its 38 digits).
+        fn toDecimal() -> Decimal {
+            let t = self.toString();
+            let d = Decimal.tryParse(t);
+            if (d == null) { throw new ValueError("a Decimal cannot hold " + t); }
+            return d;
+        }
+        // The nearest float.
+        fn toFloat() -> float { let t = self.toString(); return %{ strtod(t, 0) %} as float; }
+        fn isNaN() -> bool { return %{ (self->hi >> 58 & 31) == 31 %} as bool; }
+        // Whether the bits are the same (1.0 and 1.00 are not).
+        fn operator==(o: Decimal128) -> bool { return %{ o != 0 && self->hi == o->hi && self->lo == o->lo %} as bool; }
+        fn toString() -> string { return %{ grav_d128_text(self->hi, self->lo) %} as string; }
+    }
+
+    // JavaScript, with the variables it sees (null for none).
+    class BsonCode {
+        public code: string
+        public scope: BsonDocument
+        constructor(code: string, scope: BsonDocument = null) { self.code = code; self.scope = scope; }
+        fn toString() -> string { return self.code; }
+    }
+
+    // Below every other value, and above every other: for ranges of shard keys and queries.
+    class BsonMinKey { fn toString() -> string { return "MinKey"; } fn operator==(o: BsonMinKey) -> bool { return %{ o != 0 %} as bool; } }
+    class BsonMaxKey { fn toString() -> string { return "MaxKey"; } fn operator==(o: BsonMaxKey) -> bool { return %{ o != 0 %} as bool; } }
+
+    // A whole number to store as an int64 even where an int32 would do.
+    class BsonLong {
+        public value: long
+        constructor(value: long) { self.value = value; }
+        fn toString() -> string { return "${self.value}"; }
+    }
+
+    // An ordered list of named values, kept as BSON (see the top of this file).
+    class BsonDocument {
+        private p: byte*                           // the BSON: its own when cap > 0, else `__keep`'s (or the empty document's)
+        private n: int
+        private cap: int = 0
+        public __keep: Bytes = null
+        private deep: int = 1                      // how deep it nests, at most
+        private idx: byte* = null                  // int*: see grav_bson_ibuild (only while set() works on many fields)
+        private icap: int = 0
+        private icount: int = 0
+        private version: int = 0                   // changes: an iterator notices
+
+        // An empty document.
+        constructor() { self.reset(); }
+        destructor() { %{ if (self->cap) free(self->p); free(self->idx); %}; }
+        private fn reset() {
+            %{ if (self->cap) free(self->p); self->p = (grav_u8*)grav_bson_none; self->n = 5; self->cap = 0; self->deep = 1; %};
+            self.__keep = null;
+            self.unindex();
+        }
+        private fn unindex() { %{ free(self->idx); self->idx = 0; self->icap = 0; %}; self.version += 1; }
+        // (after free(x), which zeroes the fields, it is an empty document again)
+        private fn own() { if (self.n == 0) { self.reset(); } }
+
+        // The document in b[from..to), checked, and read in place: `b` must not change after.
+        static fn __view(b: Bytes, from: int, to: int) -> BsonDocument {
+            if (from < 0 || to > b.size() || from > to) { throw new IndexError("${from}..${to} is outside ${b.size()} bytes"); }
+            let p = b.rawData();
+            let err = "";
+            let at = 0 as long;
+            let deep = %{ grav_bson_check(p + from, (long long)to - from, &err, &at) %} as int;
+            if (deep < 0) { throw new ValueError("BSON: " + err + " (at byte ${at})"); }
+            let d = new BsonDocument();
+            d.p = %{ p + from %} as byte*;
+            d.n = to - from;
+            d.deep = deep;
+            d.__keep = b;
+            return d;
+        }
+        // A copy of a document that is known to be good.
+        static fn __copyOf(p: byte*, n: int, deep: int) -> BsonDocument {
+            let d = new BsonDocument();
+            if (n > 5) { %{ d->p = (grav_u8*)malloc((size_t)n); if (!d->p) abort(); memcpy(d->p, p, (size_t)n); d->n = d->cap = n; %}; }
+            d.deep = deep < 1 ? 1 : deep;
+            return d;
+        }
+        // For the driver: the bytes (valid until the document changes), and how many.
+        fn __data() -> byte* { return self.n == 0 ? %{ (grav_u8*)grav_bson_none %} as byte* : self.p; }
+        fn __size() -> int { return self.n == 0 ? 5 : self.n; }
+        fn __deep() -> int { return self.deep; }
+        // For the driver: the document (type 3) or array (4) in field `key`, read in place from the
+        // bytes of the message this one is in; null when it is not one.
+        fn __inner(key: string, type: int) -> BsonDocument {
+            let off = self.find(key);
+            if (off < 0 || %{ self->p[off] != type %} as bool) { return null; }
+            let d = BsonDocument.inside(self, %{ self->p + grav_bson_val(self->p, off) %} as byte*);
+            d.__keep = self.__keep;
+            return d;
+        }
+        // A copy of the document that is the element at `off`; null when that is something else.
+        fn __docAt(off: int) -> BsonDocument {
+            if (%{ self->p[off] != 3 %} as bool) { return null; }
+            let q = %{ self->p + grav_bson_val(self->p, off) %} as byte*;
+            return BsonDocument.__copyOf(q, %{ (int)grav_bson_r32(q) %} as int, self.deep - 1);
+        }
+
+        // ── reading ──────────────────────────────────────────────────────────────
+        private fn find(key: string) -> int {
+            let seen = 0;
+            return %{ grav_bson_find(self->p, self->n, key, (size_t)grav_str_len(key), &seen) %} as int;
+        }
+        // How many fields it has (it counts them).
+        fn size() -> int { return %{ grav_bson_count(self->p, self->n) %} as int; }
+        fn isEmpty() -> bool { return self.n <= 5; }
+        // How many bytes it takes.
+        fn byteSize() -> int { return self.__size(); }
+        // Whether it has a field called `key` (null counts).
+        fn has(key: string) -> bool { return self.find(key) >= 0; }
+        // The field names, in order.
+        fn keys() -> Array<string> {
+            let out = new Array<string>();
+            let off = 4;
+            while (off < self.n - 1) { out.push(self.__keyAt(off)); off = self.__next(off); }
+            return out;
+        }
+        // The value of field `key`; null when it is null or not there (has() tells).
+        fn get(key: string) -> any { let off = self.find(key); return off < 0 ? null : self.__valueAt(off); }
+        fn operator[](key: string) -> any { return self.get(key); }
+        // The value at a dotted path, as in queries: "address.city", "lines.0.price".
+        fn path(dotted: string) -> any {
+            let at: any = self;
+            for (part in Str.split(dotted, ".")) {
+                if (at is BsonDocument) { at = (at as BsonDocument).get(part); }
+                else if (at is Array<any> && Str.isDigits(part)) { at = (at as Array<any>).getOr(Format.toIntOr(part, -1), null); }
+                else { return null; }
+            }
+            return at;
+        }
+        // What kind of value field `key` holds.
+        fn typeOf(key: string) -> BsonType { let off = self.find(key); return off < 0 ? BsonType.Missing : %{ (int)self->p[off] %} as int as BsonType; }
+        // Whether field `key` is null, or not there.
+        fn isNull(key: string) -> bool { let t = self.typeOf(key); return t == BsonType.Missing || t == BsonType.Null || t == BsonType.Undefined; }
+        // Field `key` as text: numbers and the like as their text, null and nothing as "".
+        fn getString(key: string) -> string {
+            let off = self.find(key);
+            if (off < 0) { return ""; }
+            if (%{ self->p[off] == 0x02 %} as bool) {
+                return %{ ({ const grav_u8* grav_v = self->p + grav_bson_val(self->p, off); grav_bson_str(grav_v + 4, (long long)grav_bson_r32(grav_v) - 1); }) %} as string;
+            }
+            let v = self.__valueAt(off);
+            return v == null ? "" : "${v}";
+        }
+        // Field `key` as a whole number (0 for null and nothing; text is parsed; ValueError
+        // when it is not a number, or a decimal with a fraction).
+        fn getInt(key: string) -> long {
+            let v = self.get(key);
+            if (v == null) { return 0; }
+            if (v is long) { return v as long; }
+            if (v is float) {
+                let f = v as float;
+                if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) { throw new ValueError("field '" + key + "' is outside the long range: ${f}"); }
+                return f as long;
+            }
+            if (v is bool) { return (v as bool) ? 1 : 0; }
+            if (v is Decimal128) {
+                let d = (v as Decimal128).toDecimal();
+                if (!d.isWhole()) { throw new ValueError("field '" + key + "' is not a whole number: " + d.toString()); }
+                return d.toLong();
+            }
+            if (v is string) {
+                let s = Str.trim(v as string);
+                let bad: long = -9223372036854775807;
+                let n = Format.toLongOr(s, bad);
+                if (n != bad || s == "-9223372036854775807") { return n; }
+            }
+            throw self.wrong(key, "a number");
+        }
+        // Field `key` as a float (0 for null and nothing).
+        fn getFloat(key: string) -> float {
+            let v = self.get(key);
+            if (v == null) { return 0.0; }
+            if (v is float) { return v as float; }
+            if (v is long) { return (v as long) as float; }
+            if (v is Decimal128) { return (v as Decimal128).toFloat(); }
+            if (v is string && Format.isNumber(v as string)) { return Format.toFloatOr(v as string, 0.0); }
+            throw self.wrong(key, "a number");
+        }
+        // Field `key` as a bool: numbers other than 0 are true; null and nothing are false.
+        fn getBool(key: string) -> bool {
+            let v = self.get(key);
+            if (v == null) { return false; }
+            if (v is bool) { return v as bool; }
+            if (v is float) { return v as float != 0.0; }
+            if (v is long) { return v as long != 0 as long; }
+            throw self.wrong(key, "a bool");
+        }
+        // Field `key` as bytes, whatever its subtype (text as its UTF-8; empty for null and nothing).
+        fn getBytes(key: string) -> Bytes {
+            let v = self.get(key);
+            if (v == null) { return new Bytes(); }
+            if (v is Bytes) { return v as Bytes; }
+            if (v is BsonBinary) { return (v as BsonBinary).data; }
+            if (v is string) { return Bytes.fromString(v as string); }
+            throw self.wrong(key, "binary");
+        }
+        // Field `key` as a moment (null for null and nothing; text is parsed; an ObjectId gives when it was made).
+        fn getDateTime(key: string) -> DateTime {
+            let v = self.get(key);
+            if (v == null) { return null; }
+            if (v is DateTime) { return v as DateTime; }
+            if (v is ObjectId) { return (v as ObjectId).timestamp(); }
+            let d = v is string ? DateTime.tryParse(v as string) : null;
+            if (d == null) { throw self.wrong(key, "a date"); }
+            return d;
+        }
+        // Field `key` as an exact Decimal (null for null and nothing).
+        fn getDecimal(key: string) -> Decimal {
+            let v = self.get(key);
+            if (v == null) { return null; }
+            if (v is Decimal128) { return (v as Decimal128).toDecimal(); }
+            if (v is long) { return Decimal.of(v as long); }
+            if (v is float) { return Decimal.fromFloat(v as float); }
+            let d = v is string ? Decimal.tryParse(v as string) : null;
+            if (d == null) { throw self.wrong(key, "a decimal number"); }
+            return d;
+        }
+        // Field `key` as an ObjectId (null for null and nothing; 24 hexadecimal digits are read).
+        fn getObjectId(key: string) -> ObjectId {
+            let v = self.get(key);
+            if (v == null) { return null; }
+            if (v is ObjectId) { return v as ObjectId; }
+            let id = v is string ? ObjectId.tryParse(v as string) : null;
+            if (id == null) { throw self.wrong(key, "an ObjectId"); }
+            return id;
+        }
+        // The document in field `key`: a copy (null for null and nothing).
+        fn getDocument(key: string) -> BsonDocument {
+            let v = self.get(key);
+            if (v == null) { return null; }
+            if (!(v is BsonDocument)) { throw self.wrong(key, "a document"); }
+            return v as BsonDocument;
+        }
+        // The array in field `key`: a copy (null for null and nothing).
+        fn getArray(key: string) -> Array<any> {
+            let v = self.get(key);
+            if (v == null) { return null; }
+            if (!(v is Array<any>)) { throw self.wrong(key, "an array"); }
+            return v as Array<any>;
+        }
+        private fn wrong(key: string, what: string) -> ValueError {
+            return new ValueError("field '" + key + "' is not " + what + ": it holds ${self.typeOf(key)}");
+        }
+        // Its fields one by one: `for ((name, value) in doc)`.
+        fn iterator() -> BsonFields { return new BsonFields(self); }
+        fn __version() -> int { return self.version; }
+        fn __next(off: int) -> int { return %{ grav_bson_next(self->p, off) %} as int; }
+        fn __keyAt(off: int) -> string { return %{ grav_strdup((const char*)self->p + off + 1) %} as string; }
+        // The value of the field at `off`.
+        fn __valueAt(off: int) -> any {
+            let v: any = null;
+            let t = %{ ({ GravAny grav_a = grav_any_null(); int grav_t = grav_bson_get(self->p, off, &grav_a);
+                          if (!grav_t) v = grav_any_retain(grav_a); grav_t; }) %} as int;
+            if (t == 0) { return v; }
+            let q = %{ self->p + grav_bson_val(self->p, off) %} as byte*;
+            switch (t) {
+                case 0x03: return BsonDocument.__copyOf(q, %{ (int)grav_bson_r32(q) %} as int, self.deep - 1)
+                case 0x04: {
+                    let a = BsonDocument.inside(self, q);
+                    let out = new Array<any>(%{ grav_bson_count(q, (int)grav_bson_r32(q)) %} as int);
+                    let i = 4;
+                    while (i < a.n - 1) { out.push(a.__valueAt(i)); i = a.__next(i); }
+                    a.p = null;
+                    a.n = 0;
+                    return out;
+                }
+                case 0x05: {
+                    let sub = %{ (int)q[4] %} as int;
+                    let skip = sub == 2 ? 4 : 0;       // (the old subtype 2 has its length twice)
+                    let b = new Bytes(%{ (int)grav_bson_r32(q) - skip %} as int);
+                    b.appendRaw(%{ (grav_u8*)q + 5 + skip %} as byte*, %{ (int)grav_bson_r32(q) - skip %} as int);
+                    if (sub == 0) { return b; }
+                    return new BsonBinary(b, sub);
+                }
+                case 0x07: return new ObjectId(%{ grav_oid_hi(q) %} as ulong, %{ grav_oid_lo(q) %} as uint)
+                case 0x09: {
+                    let ms = %{ (long long)grav_bson_r64(q) %} as long;
+                    let rest = Math.floorMod(ms, 1000);
+                    return DateTime.fromUnix((ms - rest) / 1000, (rest as int) * 1000);
+                }
+                case 0x0b: return new BsonRegex(%{ grav_strdup((const char*)q) %} as string, %{ grav_strdup((const char*)q + strlen((const char*)q) + 1) %} as string)
+                case 0x0c: {
+                    let id = %{ (grav_u8*)q + 4 + grav_bson_r32(q) %} as byte*;
+                    return new BsonDocument().set("$ref", %{ grav_strdup((const char*)q + 4) %} as string)
+                                             .set("$id", new ObjectId(%{ grav_oid_hi(id) %} as ulong, %{ grav_oid_lo(id) %} as uint));
+                }
+                case 0x0d: return new BsonCode(%{ grav_strdup((const char*)q + 4) %} as string)
+                case 0x0f: {
+                    let s = %{ (grav_u8*)q + 8 + grav_bson_r32(q + 4) %} as byte*;
+                    return new BsonCode(%{ grav_strdup((const char*)q + 8) %} as string, BsonDocument.__copyOf(s, %{ (int)grav_bson_r32(s) %} as int, self.deep - 1));
+                }
+                case 0x11: return new BsonTimestamp(%{ grav_bson_r32(q + 4) %} as uint, %{ grav_bson_r32(q) %} as uint)
+                case 0x13: return new Decimal128(%{ grav_bson_r64(q + 8) %} as ulong, %{ grav_bson_r64(q) %} as ulong)
+                case 0x7f: return new BsonMaxKey()
+                default: return new BsonMinKey()
+            }
+            return null;
+        }
+        // The document or array at `q` in `d`'s bytes, in place (the caller lets go of it before `d` changes).
+        private static fn inside(d: BsonDocument, q: byte*) -> BsonDocument {
+            let a = new BsonDocument();
+            a.p = q;
+            a.n = %{ (int)grav_bson_r32(q) %} as int;
+            a.deep = d.deep - 1;
+            return a;
+        }
+
+        // ── writing ──────────────────────────────────────────────────────────────
+        // Sets field `key`, where it was or else at the end; returns this document. A document
+        // or array is copied in. ValueError for a value BSON cannot hold, or nesting past 200.
+        fn set(key: string, value: any) -> BsonDocument { self.own(); self.put(self.place(key), key, value); return self; }
+        fn operator[]=(key: string, value: any) { self.set(key, value); }
+        // Sets it as an int64, also when an int32 would hold it.
+        fn setLong(key: string, value: long) -> BsonDocument { return self.set(key, new BsonLong(value)); }
+        // Adds a field at the end without looking whether there is one of that name.
+        fn __append(key: string, value: any) -> BsonDocument { self.own(); self.unindex(); self.put(-1, key, value); return self; }
+        // Adds the array whose elements are the fields of `items` (named "0", "1", ...) at the end.
+        fn __appendArray(key: string, items: BsonDocument) -> BsonDocument { self.own(); self.unindex(); self.embed(-1, key, 0x04, items); return self; }
+        // Removes field `key`; whether it was there.
+        fn remove(key: string) -> bool {
+            let off = self.find(key);
+            if (off < 0) { return false; }
+            self.unindex();
+            %{ grav_bson_room(&self->p, self->n, &self->cap, self->n);
+               int grav_e = grav_bson_next(self->p, off);
+               memmove(self->p + off, self->p + grav_e, (size_t)(self->n - grav_e));
+               self->n -= grav_e - off;
+               grav_bson_w32(self->p, (uint32_t)self->n); %};
+            self.__keep = null;
+            return true;
+        }
+        // Removes every field.
+        fn clear() { self.reset(); }
+        // Sets every field of `other` in this one.
+        fn setAll(other: BsonDocument) -> BsonDocument {
+            let from = other == self ? other.copy() : other;
+            for ((k, v) in from) { self.set(k, v); }
+            return self;
+        }
+        // A copy that changes on its own.
+        fn copy() -> BsonDocument { return BsonDocument.__copyOf(self.__data(), self.__size(), self.deep); }
+
+        // Where set() writes `key`: its field, or -1 for the end.
+        private fn place(key: string) -> int {
+            if (self.idx != null) { return %{ ({ int* grav_i = grav_bson_iplace((int*)self->idx, self->icap, self->p, key, (size_t)grav_str_len(key)); *grav_i ? *grav_i : -1; }) %} as int; }
+            let seen = 0;
+            let off = %{ grav_bson_find(self->p, self->n, key, (size_t)grav_str_len(key), &seen) %} as int;
+            if (seen > 32 && off < 0) { %{ self->idx = (grav_u8*)grav_bson_ibuild(self->p, self->n, seen, &self->icap); self->icount = seen; %}; }
+            return off;
+        }
+        // After a field was written at `at` (the document had `size` bytes before): the index follows.
+        private fn wrote(at: int, key: string, size: int) {
+            self.__keep = null;                         // (what it viewed was copied when it grew)
+            self.version += 1;
+            if (self.idx == null) { return; }
+            if (at >= 0) { if (self.n != size) { self.unindex(); } return; }
+            %{ if (++self->icount * 2 > self->icap) { free(self->idx); self->idx = (grav_u8*)grav_bson_ibuild(self->p, self->n, self->icount, &self->icap); }
+               else *grav_bson_iplace((int*)self->idx, self->icap, self->p, key, (size_t)grav_str_len(key)) = size - 1; %};
+        }
+        private fn tooBig() -> ValueError { return new ValueError("a BSON document holds at most 2 GiB"); }
+        private fn put(at: int, key: string, value: any) {
+            let size = self.n;
+            let kn = key.length;
+            if (!(%{ grav_bson_utf8((const grav_u8*)key, kn) %} as bool)) { throw new ValueError("a field name that is not UTF-8"); }
+            let r = %{ grav_bson_put(&self->p, &self->n, &self->cap, at, key, kn, value) %} as int;
+            if (r == 1) { self.wrote(at, key, size); return; }
+            if (r < 0) {
+                if (r == -1) { throw self.tooBig(); }
+                throw new ValueError("field '" + key + "': " + (r == -2 ? "${value} is past an int64" : r == -3 ? "text that is not UTF-8" : "a function is not a BSON value"));
+            }
+            if (value is BsonDocument) { self.embed(at, key, 0x03, value as BsonDocument); return; }
+            if (value is ObjectId) {
+                let id = (value as ObjectId).toBytes();
+                self.raw(at, key, 0x07, id.rawData(), 12);
+                return;
+            }
+            if (value is DateTime) {
+                let t = value as DateTime;
+                let s = t.unix();
+                let ms = t.micros() / 1000;
+                if (s > 9223372036854775 || s < -9223372036854775) { throw new ValueError("field '" + key + "': a date outside BSON's range"); }
+                self.word(at, key, 0x09, s * 1000 + ms);
+                return;
+            }
+            if (value is Array<any>) { self.embed(at, key, 0x04, BsonDocument.listOf(value as Array<any>)); return; }
+            if (value is Bytes) { self.binary(at, key, value as Bytes, 0); return; }
+            if (value is BsonLong) { self.word(at, key, 0x12, (value as BsonLong).value); return; }
+            if (value is Decimal || value is Decimal128) {
+                let d = value is Decimal ? Decimal128.of(value as Decimal) : value as Decimal128;
+                %{ grav_u8 grav_b[16]; grav_bson_w64(grav_b, d->lo); grav_bson_w64(grav_b + 8, d->hi); %};
+                self.raw(at, key, 0x13, %{ grav_b %} as byte*, 16);
+                return;
+            }
+            if (value is JsonValue) { self.put(at, key, Bson.fromJson(value as JsonValue)); return; }
+            if (value is BsonBinary) { let b = value as BsonBinary; self.binary(at, key, b.data, b.subtype); return; }
+            if (value is BsonRegex) {
+                let r = value as BsonRegex;
+                self.pair(at, key, r.pattern, r.options);
+                return;
+            }
+            if (value is BsonTimestamp) { let t = value as BsonTimestamp; self.word(at, key, 0x11, %{ (long long)((uint64_t)t->seconds << 32 | t->increment) %} as long); return; }
+            if (value is BsonCode) { self.code(at, key, value as BsonCode); return; }
+            if (value is BsonMinKey) { self.raw(at, key, 0xff, null, 0); return; }
+            if (value is BsonMaxKey) { self.raw(at, key, 0x7f, null, 0); return; }
+            let items = ClassInfo.listItems(value);
+            if (items != null) { self.embed(at, key, 0x04, BsonDocument.listOf(items)); return; }
+            let entries = ClassInfo.mapEntries(value);
+            if (entries != null) { self.embed(at, key, 0x03, Bson.from(entries)); return; }
+            throw new ValueError("field '" + key + "': a " + typename(value) + " is not a BSON value (see Bson)");
+        }
+        // The elements as the fields "0", "1", ... of a document, as BSON has arrays.
+        static fn listOf(items: Array<any>) -> BsonDocument {
+            let d = new BsonDocument();
+            for (i, v in items) { d.put(-1, "${i}", v); }
+            return d;
+        }
+        private fn raw(at: int, key: string, type: int, data: byte*, len: int) {
+            let size = self.n;
+            if (!(%{ ({ grav_u8* grav_q = grav_bson_slot(&self->p, &self->n, &self->cap, at, key, (int)grav_str_len(key), type, len);
+                        if (grav_q && len) memcpy(grav_q, data, (size_t)len); grav_q != 0; }) %} as bool)) { throw self.tooBig(); }
+            self.wrote(at, key, size);
+        }
+        private fn word(at: int, key: string, type: int, v: long) {
+            %{ grav_u8 grav_b[8]; grav_bson_w64(grav_b, (uint64_t)v); %};
+            self.raw(at, key, type, %{ grav_b %} as byte*, 8);
+        }
+        private fn embed(at: int, key: string, type: int, d: BsonDocument) {
+            if (d.deep >= 200) { throw new ValueError("field '" + key + "': documents nested more than 200 deep"); }
+            let from = %{ d == self %} as bool ? d.copy() : d;       // (its bytes may move)
+            let deep = from.deep + 1;
+            self.raw(at, key, type, from.__data(), from.__size());
+            if (deep > self.deep) { self.deep = deep; }
+        }
+        private fn binary(at: int, key: string, b: Bytes, subtype: int) {
+            let size = self.n;
+            let data = b.rawData();
+            let len = b.size();
+            if (!(%{ ({ int grav_x = subtype == 2 ? 4 : 0;
+                        grav_u8* grav_q = grav_bson_slot(&self->p, &self->n, &self->cap, at, key, (int)grav_str_len(key), 0x05, 5LL + grav_x + len);
+                        if (grav_q) {
+                            grav_bson_w32(grav_q, (uint32_t)(len + grav_x)); grav_q[4] = (grav_u8)subtype;
+                            if (grav_x) grav_bson_w32(grav_q + 5, (uint32_t)len);
+                            if (len) memcpy(grav_q + 5 + grav_x, data, (size_t)len);
+                        }
+                        grav_q != 0; }) %} as bool)) { throw self.tooBig(); }
+            self.wrote(at, key, size);
+        }
+        private static fn textual(s: string) {
+            if (!(%{ grav_bson_utf8((const grav_u8*)s, grav_str_len(s)) %} as bool)) { throw new ValueError("text that is not UTF-8"); }
+        }
+        private fn pair(at: int, key: string, a: string, b: string) {
+            BsonDocument.textual(a);
+            BsonDocument.textual(b);
+            let t = new Bytes().appendString(a).appendByte(0).appendString(b).appendByte(0);
+            self.raw(at, key, 0x0b, t.rawData(), t.size());
+        }
+        private fn code(at: int, key: string, c: BsonCode) {
+            BsonDocument.textual(c.code);
+            let t = new Bytes().appendUintLE(c.code.length + 1, 4).appendString(c.code).appendByte(0);
+            if (c.scope == null) { self.raw(at, key, 0x0d, t.rawData(), t.size()); return; }
+            if (c.scope.deep >= 200) { throw new ValueError("field '" + key + "': documents nested more than 200 deep"); }
+            let all = new Bytes().appendUintLE((4 + t.size() + c.scope.__size()) as long, 4).append(t);
+            all.appendRaw(c.scope.__data(), c.scope.__size());
+            let deep = c.scope.deep + 1;
+            self.raw(at, key, 0x0f, all.rawData(), all.size());
+            if (deep > self.deep) { self.deep = deep; }
+        }
+
+        // ── as other things ──────────────────────────────────────────────────────
+        // The BSON, copied.
+        fn toBytes() -> Bytes { let b = new Bytes(self.__size()); b.appendRaw(self.__data(), self.__size()); return b; }
+        // The fields as a map (which does not keep their order).
+        fn toMap() -> HashMap<string, any> {
+            let m = new HashMap<string, any>();
+            for ((k, v) in self) { if (!m.containsKey(k)) { m.put(k, v); } }
+            return m;
+        }
+        // As Extended JSON v2: relaxed (numbers and dates as people write them), or
+        // canonical (every type spelled out, so parsing it gives the same BSON).
+        fn toJson(canonical: bool = false) -> JsonValue { return Json.parse(self.toText(canonical)); }
+        // The same, as text.
+        fn toText(canonical: bool = false) -> string { let p = self.__data(); return %{ grav_bson_text(p, canonical) %} as string; }
+        // Its relaxed Extended JSON.
+        fn toString() -> string { return self.toText(false); }
+        // Whether both have the same fields, in the same order, with the same types and values.
+        fn operator==(o: BsonDocument) -> bool {
+            if (%{ o == 0 %} as bool) { return false; }
+            let a = self.__data();
+            let b = o.__data();
+            let n = self.__size();
+            return n == o.__size() && %{ !memcmp(a, b, (size_t)n) %} as bool;
+        }
+    }
+
+    // A document's fields in order. Changing the document meanwhile is a StateError.
+    class BsonFields implements Iterator<Entry<string, any>> {
+        private d: BsonDocument
+        private off: int = 4
+        private version: int
+        constructor(d: BsonDocument) { self.d = d; self.version = d.__version(); }
+        public fn hasNext() -> bool {
+            if (self.d.__version() != self.version) { throw new StateError("the document changed while its fields were being walked"); }
+            return self.off < self.d.__size() - 1;
+        }
+        public fn next() -> Entry<string, any> {
+            if (!self.hasNext()) { throw new StateError("no more fields"); }
+            let at = self.off;
+            self.off = self.d.__next(at);
+            return Entry<string, any> { first: self.d.__keyAt(at), second: self.d.__valueAt(at) };
+        }
+    }
+
+    // BSON bytes and Extended JSON, in and out.
+    class Bson {
+        // The BSON of `d`.
+        static fn encode(d: BsonDocument) -> Bytes { return d.toBytes(); }
+        // The document that is all of `b` (ValueError when it is not a good one).
+        static fn decode(b: Bytes) -> BsonDocument {
+            let v = BsonDocument.__view(b, 0, b.size());
+            return BsonDocument.__copyOf(v.__data(), v.__size(), v.__deep());
+        }
+        // A document from a map, a JSON object, or a document (a copy).
+        static fn from(x: any) -> BsonDocument {
+            if (x is BsonDocument) { return (x as BsonDocument).copy(); }
+            if (x is JsonValue) {
+                let v = Bson.fromJson(x as JsonValue);
+                if (v is BsonDocument) { return v as BsonDocument; }
+                throw new ValueError("the JSON is not a document but ${v}");
+            }
+            let m = ClassInfo.mapEntries(x);
+            if (m == null) { throw new ValueError("a " + typename(x) + " is not a document: a map with string keys, a JSON object or a BsonDocument is"); }
+            let d = new BsonDocument();
+            for ((k, v) in m) { d.__append(k, v); }
+            return d;
+        }
+        // The document in Extended JSON text, relaxed or canonical (ValueError when it is not one).
+        static fn parse(text: string) -> BsonDocument { return Bson.from(Json.parse(text)); }
+
+        // The value Extended JSON stands for: {"$oid": "..."} is an ObjectId, {"$date": ...} a
+        // DateTime, a plain object a BsonDocument, an array an Array<any>.
+        static fn fromJson(v: JsonValue) -> any { return Bson.read(v, 0); }
+        private static fn read(v: JsonValue, depth: int) -> any {
+            if (depth > 200) { throw new ValueError("JSON nested more than 200 deep"); }
+            if (v == null || v.isNull()) { return null; }
+            if (v.isBool()) { return v.asBool(); }
+            if (v.isString()) { return v.asString(); }
+            if (v.isNumber()) { if (v.isInteger()) { return v.asLong(); } return v.asFloat(); }
+            if (v.isArray()) {
+                let out = new Array<any>(v.size());
+                for (x in v) { out.push(Bson.read(x, depth + 1)); }
+                return out;
+            }
+            if (v.size() > 0 && Str.startsWith(v.__keyAt(0), "$")) {
+                let known = false;
+                let special = Bson.special(v, depth, &known);
+                if (known) { return special; }
+            }
+            let d = new BsonDocument();
+            for ((k, x) in v.entries()) { d.__append(k, Bson.read(x, depth + 1)); }   // (a JSON object has no key twice)
+            return d;
+        }
+        // The value of an object that is one of Extended JSON's own ({"$oid": ...}).
+        private static fn special(v: JsonValue, depth: int, known: bool*) -> any {
+            let name = v.__keyAt(0);
+            let one = v.size() == 1;
+            let x = v.__valueAt(0);
+            *known = true;
+            switch (name) {
+                case "$oid": return ObjectId.parse(Bson.text(v, one))
+                case "$symbol": return Bson.text(v, one)
+                case "$numberInt": {
+                    let n = Bson.whole(Bson.text(v, one), name);
+                    if (n != ((n as int) as long)) { throw new ValueError("$numberInt: ${n} is past an int32"); }
+                    return n;
+                }
+                case "$numberLong": return new BsonLong(Bson.whole(Bson.text(v, one), name))
+                case "$numberDouble": {
+                    let t = Bson.text(v, one);
+                    if (t == "NaN") { return 0.0 / 0.0; }
+                    if (t == "Infinity") { return 1.0 / 0.0; }
+                    if (t == "-Infinity") { return -1.0 / 0.0; }
+                    if (!Format.isNumber(t)) { throw new ValueError("$numberDouble: not a number: '" + t + "'"); }
+                    return %{ strtod(t, 0) %} as float;
+                }
+                case "$numberDecimal": return Decimal128.parse(Bson.text(v, one))
+                case "$uuid": return BsonBinary.uuid(Bson.text(v, one))
+                case "$binary": {
+                    if (!one || !x.isObject() || x.size() != 2 || !x.has("base64") || !x.has("subType")) { throw Bson.malformed(v); }
+                    let t = x.get("base64").asString();
+                    let s = x.get("subType").asString();
+                    if (!Base64.isValid(t)) { throw new ValueError("$binary: not Base64"); }
+                    if (!(%{ strspn(s, "0123456789abcdefABCDEF") == strlen(s) && *s && strlen(s) <= 2 %} as bool)) { throw new ValueError("$binary: a bad subType '" + s + "'"); }
+                    let sub = %{ (int)strtol(s, 0, 16) %} as int;
+                    let data = Base64.decodeBytes(t);
+                    if (sub == 0) { return data; }
+                    return new BsonBinary(data, sub);
+                }
+                case "$date": {
+                    if (!one) { throw Bson.malformed(v); }
+                    let ms = 0 as long;
+                    if (x.isString()) {
+                        let t = x.asString();                                    // (a time without a zone would be local time)
+                        let cut = Str.indexOf(t, "T");
+                        let d = cut > 0 && Str.indexOfAny(t[cut..], "Z+-") > 0 ? DateTime.tryParse(t) : null;
+                        if (d == null) { throw new ValueError("$date: not an ISO 8601 time with its zone: '" + t + "'"); }
+                        return d;
+                    }
+                    if (x.isObject() && x.has("$numberLong")) { ms = (Bson.read(x, depth + 1) as BsonLong).value; }
+                    else if (x.isInteger()) { ms = x.asLong(); }
+                    else { throw Bson.malformed(v); }
+                    let rest = Math.floorMod(ms, 1000);
+                    return DateTime.fromUnix((ms - rest) / 1000, (rest as int) * 1000);
+                }
+                case "$timestamp": {
+                    if (!one || !x.isObject() || x.size() != 2 || !x.has("t") || !x.has("i")) { throw Bson.malformed(v); }
+                    let t = x.get("t").asLong();
+                    let i = x.get("i").asLong();
+                    if (t < 0 || t > 4294967295 || i < 0 || i > 4294967295) { throw Bson.malformed(v); }
+                    return new BsonTimestamp(t as uint, i as uint);
+                }
+                case "$regularExpression": {
+                    if (!one || !x.isObject() || x.size() != 2 || !x.has("pattern") || !x.has("options")) { throw Bson.malformed(v); }
+                    return new BsonRegex(x.get("pattern").asString(), x.get("options").asString());
+                }
+                case "$minKey": { if (!one) { throw Bson.malformed(v); } return new BsonMinKey(); }
+                case "$maxKey": { if (!one) { throw Bson.malformed(v); } return new BsonMaxKey(); }
+                case "$undefined": { if (!one) { throw Bson.malformed(v); } return null; }
+                case "$code": {
+                    if (!x.isString() || (!one && (v.size() != 2 || !v.has("$scope")))) { throw Bson.malformed(v); }
+                    return new BsonCode(x.asString(), one ? null : Bson.from(v.get("$scope")));
+                }
+                case "$dbPointer": {
+                    if (!one || !x.isObject()) { throw Bson.malformed(v); }
+                    return Bson.read(x, depth + 1);
+                }
+                default: { *known = false; return null; }                        // ({"$gt": 5} is a query's)
+            }
+            return null;
+        }
+        private static fn malformed(v: JsonValue) -> ValueError { return new ValueError("not Extended JSON: " + Str.truncate(v.toJson(), 100)); }
+        private static fn text(v: JsonValue, one: bool) -> string {
+            let x = v.__valueAt(0);
+            if (!one || !x.isString()) { throw Bson.malformed(v); }
+            return x.asString();
+        }
+        private static fn whole(t: string, name: string) -> long {
+            let bad: long = -9223372036854775807;
+            let n = Format.toLongOr(t, bad);
+            if (n == bad && t != "-9223372036854775807") { throw new ValueError(name + ": not a whole number: '" + t + "'"); }
+            return n;
+        }
+        // `value` as Extended JSON (see BsonDocument.toJson).
+        static fn toJson(value: any, canonical: bool = false) -> JsonValue { return new BsonDocument().set("v", value).toJson(canonical).get("v"); }
+    }
+
+    // A document from names and values in turn: `bson("age", bson("$gt", 18), "name", "Ada")`.
+    fn bson(...pairs: any) -> BsonDocument {
+        let n = pairs.length;
+        if (n % 2 != 0) { throw new ValueError("bson() takes names and values in turn, not ${n} arguments"); }
+        let d = new BsonDocument();
+        for (i in 0..n / 2) {
+            let k = pairs[2 * i];
+            if (!(k is string)) { throw new ValueError("bson(): argument ${2 * i + 1} should be a field's name, not ${k}"); }
+            d.set(k as string, pairs[2 * i + 1]);
+        }
+        return d;
+    }
+    // An array of any values: `bson("tags", bsonArray("a", 2, null))`.
+    fn bsonArray(...items: any) -> Array<any> {
+        let a = new Array<any>(items.length);
+        for (i in 0..items.length) { a.push(items[i]); }
+        return a;
+    }
+}
