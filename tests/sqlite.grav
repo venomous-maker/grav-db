@@ -409,7 +409,7 @@ test "arguments one after the other" {
     db.each("SELECT name FROM gdb_args WHERE id = 3", fn(r: Row) { seen += r.getString("name") })
     assertEq(seen, "Ada Bob Cy")
     // One null is one argument, in either form.
-    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null), 1 as long)
+    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null as any), 1 as long)
     assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", [null]), 1 as long)
     assertEq(db.queryValue("SELECT COUNT(*) FROM gdb_args WHERE age IS NULL") as long, 2 as long)
     let st = db.prepare("SELECT name FROM gdb_args WHERE id = ?")
@@ -431,7 +431,7 @@ test "insert takes them too, and floats in DECIMAL columns" {
     let db = Sqlite.open(":memory:")
     db.exec("CREATE TABLE prices (id INTEGER PRIMARY KEY, price DECIMAL(10,2))")
     assertEq(db.insert("INSERT INTO prices (price) VALUES (?)", 19.9), 1 as long)
-    assertEq(db.insert("INSERT INTO prices (price) VALUES (?)", null), 2 as long)
+    assertEq(db.insert("INSERT INTO prices (price) VALUES (?)", null as any), 2 as long)
     // (SQLite keeps them as floats: each is the shortest decimal that reads as it)
     for (x in [0.1, -2.75, 3.0, 1234567.891, 0.000001, 123456789012345.0, 1e20, 0.1 + 0.2, 1.0 / 3.0]) {
         let d = db.queryValue("SELECT price FROM prices WHERE id = ?", db.insert("INSERT INTO prices (price) VALUES (?)", x)) as Decimal

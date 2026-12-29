@@ -438,7 +438,7 @@ test "arguments one after the other" {
     db.each("SELECT name FROM gdb_args WHERE id = 3", fn(r: Row) { seen += r.getString("name") })
     assertEq(seen, "Ada Bob Cy")
     // One null is one argument, in either form.
-    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null), 1 as long)
+    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null as any), 1 as long)
     assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", [null]), 1 as long)
     assertEq(db.queryValue("SELECT COUNT(*) FROM gdb_args WHERE age IS NULL") as long, 2 as long)
     let st = db.prepare("SELECT name FROM gdb_args WHERE id = ?")
