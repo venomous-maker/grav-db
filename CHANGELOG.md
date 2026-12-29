@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.6.0 (2026-12-29)
+
 ### Added
 
 - `insertMany(doc, doc...)` on a `MongoCollection`: documents one after the other, besides a list.
