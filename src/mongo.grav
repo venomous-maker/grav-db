@@ -1837,6 +1837,12 @@ namespace db {
             if (failed != null) { failed.inserted = inserted; throw failed; }
             return ids;
         }
+        // The same for documents given one after the other: insertMany(bson(...), bson(...)).
+        fn insertMany(...docs: BsonDocument) -> Array<any> {
+            let list = new Array<BsonDocument>(docs.length);
+            for (d in docs) { list.push(d); }
+            return self.insertMany(list);
+        }
         // The command that inserts, updates or deletes as `docs` say.
         private fn batch(command: string, argument: string, docs: Array<BsonDocument>, ids: Array<ObjectId>, ordered: bool, options: BsonDocument, session: MongoSession) -> MongoCall {
             let body = bson(command, self.name, "ordered", ordered);

@@ -43,6 +43,16 @@ test "URLs" {
              "unknown MySQL URL option 'colour' (socket, timeout): mysql://h/d?colour=red")
 }
 
+test "the client library is loaded and started once, whichever threads ask first" {
+    let go = new CountDownLatch(1)
+    let same = new AtomicInt(0)
+    let ts = new Array<Thread>()
+    for (_i in 0..8) { ts.push(Thread.spawn(fn() { go.wait(); if (MySql.available()) { same.increment() } })) }
+    go.countDown()
+    for (t in ts) { t.join() }
+    assertEq(same.get(), MySql.available() ? 8 : 0)
+}
+
 test "connection errors" {
     if (!MySql.available()) { return }
     assertEq(MySql.clientVersion() != "", true)
@@ -477,7 +487,7 @@ test "arguments one after the other" {
     db.each("SELECT name FROM gdb_args WHERE id = 3", fn(r: Row) { seen += r.getString("name") })
     assertEq(seen, "Ada Bob Cy")
     // One null is one argument, in either form.
-    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null), 1 as long)
+    assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", null as any), 1 as long)
     assertEq(db.execute("UPDATE gdb_args SET age = ? WHERE id = 1", [null]), 1 as long)
     assertEq(db.queryValue("SELECT COUNT(*) FROM gdb_args WHERE age IS NULL") as long, 2 as long)
     let st = db.prepare("SELECT name FROM gdb_args WHERE id = ?")

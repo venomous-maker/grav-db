@@ -63,7 +63,8 @@ namespace db {
         return o;
     }
     static inline int grav_db_itext(char* out, long long n) { return grav_db_utext(out, n < 0 ? 0ULL - (unsigned long long)n : (unsigned long long)n, n < 0); }
-    /* The shortest %g text that reads back as the finite x: its length. `out` has room for 32. */
+    /* The text of x as grav_dtoa has it (the shortest that reads back as x), with a short path for the
+       prices and the like that databases hold: its length. `out` has room for 32. */
     static int grav_db_ftext(char* out, double x) {
         long long u;
         int s, k = 0;
@@ -79,8 +80,7 @@ namespace db {
             out[k] = 0;
             return k;
         }
-        for (int p = 15; p <= 17; p++) { k = snprintf(out, 32, "%.*g", p, x); if (strtod(out, 0) == x) break; }
-        return k;
+        return (int)strlen(grav_dtoa(x, out));
     }
     %}
 
@@ -110,7 +110,11 @@ namespace db {
         return %{ grav_db_units(x, &units, &scale) %} as bool ? Decimal.of(units, scale) : Decimal.fromFloat(x);
     }
     // The same, or null when a Decimal cannot hold it (more than 38 digits, an infinity).
-    fn __tryDecimal(x: float) -> Decimal { try { return __decimalOf(x); } catch (_e: ValueError) { return null; } return null; }
+    fn __tryDecimal(x: float) -> Decimal {
+        let units = 0 as long;
+        let scale = 0;
+        return %{ grav_db_units(x, &units, &scale) %} as bool ? Decimal.of(units, scale) : Decimal.tryFromFloat(x);
+    }
     // What a call's arguments come to as a list.
     fn __list(...args: any) -> Array<any> {
         let n = args.length;

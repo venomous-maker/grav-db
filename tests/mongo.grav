@@ -586,6 +586,14 @@ test "insertMany, its limits and its errors" {
     assertEq("${e.inserted} ${e.writeErrors.size()} ${e.writeErrors[0].index}", "1 1 1")
     assertEq(e.kind(), "MongoError")
     assert(Str.contains(e.message(), "E11000"))
+    // The documents one after the other, in place of a list.
+    let more = c.insertMany(bson("_id", "a", "n", 1), bson("_id", "b", "n", 2), bson("n", 3))
+    assertEq("${more.size()} ${more[0]} ${more[1]} ${more[2] is ObjectId}", "3 a b true")
+    assertEq(c.insertMany(bson("_id", "c")).size(), 1)
+    assertEq(c.countDocuments(bson("_id", bson("$in", bsonArray("a", "b", "c", more[2])))), 4 as long)
+    e = mongoError(fn() { c.insertMany(bson("_id", "d"), bson("_id", "a")) })
+    assertEq("${e.inserted} ${e.writeErrors[0].index} ${e.isDuplicateKey()}", "1 1 true")
+    assertEq(refused(fn() { let none: BsonDocument = null; c.insertMany(bson("_id", "f"), none) }), "insertMany: document 1 is null")
     // As a DbError, for code that knows only that.
     let caught = false
     try { c.insertOne(bson("_id", 1)) } catch (x: DbError) { caught = x.code == 11000 && x.sql == "insert" }
