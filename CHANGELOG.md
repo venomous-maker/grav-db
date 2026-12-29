@@ -6,6 +6,18 @@ compiler versions it builds with.
 
 ## Unreleased
 
+### Added
+
+- `insertMany(doc, doc...)` on a `MongoCollection`: documents one after the other, besides a list.
+
+### Changed
+
+- The text of a float, and a float as a `Decimal`, are the standard library's now that those are
+  as fast; grav-db had code of its own. They are the same for every value.
+- MySQL: the client library is started as part of loading it (`GravDynTable.start`). If it will
+  not start, the error names the library.
+- Needs grav 1.25.0 or later.
+
 ## 0.5.0 (2026-12-29)
 
 - **MongoDB** (3.6 and later), with no client library: `MongoClient.open("mongodb://...")`,
