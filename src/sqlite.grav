@@ -505,7 +505,7 @@ namespace db {
                 let kind = self.kinds[j];
                 if (kind == 2 && v is string) { let d = DateTime.tryParse(v as string); if (d != null) { vals.set(at + i, d); } }
                 else if (kind == 3) {
-                    let d: Decimal = v is long ? Decimal.of(v as long) : v is float ? Decimal.tryFromFloat(v as float) : v is string ? Decimal.tryParse(v as string) : null;
+                    let d: Decimal = v is long ? Decimal.of(v as long) : v is float ? __tryDecimal(v as float) : v is string ? Decimal.tryParse(v as string) : null;
                     if (d != null) { vals.set(at + i, d); }
                 } else if (kind == 4 && v is string) { let js = Json.tryParse(v as string); if (js != null) { vals.set(at + i, js); } }
             }

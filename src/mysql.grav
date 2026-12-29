@@ -293,7 +293,7 @@ namespace db {
             case GRAV_ANY_FLOAT: {
                 double d = v.v.f;
                 if (!isfinite(d)) return -2;
-                k = (int)strlen(grav_dtoa(d, tmp));
+                k = grav_db_ftext(tmp, d);
                 if (!strpbrk(tmp, "eEni")) { memcpy(tmp + k, "e0", 3); k += 2; }   /* (a DOUBLE literal, not a DECIMAL one) */
                 break;
             }

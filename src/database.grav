@@ -24,6 +24,7 @@ import "std"
 namespace db {
 
     %{
+    #include <math.h>
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
@@ -37,6 +38,19 @@ namespace db {
         }
         return -1;
     }
+    /* x as units / 10^scale, when that has at most 15 digits, 6 of them after the point: whether it
+       does. (Both are exact and the division rounds once, so units / 10^scale is a decimal that reads as x; of
+       at most 15 digits, it is the shortest one.) */
+    static int grav_db_units(double x, long long* units, int* scale) {
+        static const double ten[] = { 1, 10, 100, 1000, 10000, 100000, 1000000 };
+        for (int s = 0; s <= 6; s++) {
+            double y = x * ten[s];
+            if (!(fabs(y) < 1e15)) return 0;                                /* (also NaN) */
+            double r = nearbyint(y);
+            if (r / ten[s] == x) { *units = (long long)r; *scale = s; return 1; }
+        }
+        return 0;
+    }
     /* n in decimal: its length (and a NUL). `out` has room for 24. */
     static inline int grav_db_utext(char* out, unsigned long long n, int neg) {
         char b[24];
@@ -49,6 +63,25 @@ namespace db {
         return o;
     }
     static inline int grav_db_itext(char* out, long long n) { return grav_db_utext(out, n < 0 ? 0ULL - (unsigned long long)n : (unsigned long long)n, n < 0); }
+    /* The text of x as grav_dtoa has it (the shortest that reads back as x), with a short path for the
+       prices and the like that databases hold: its length. `out` has room for 32. */
+    static int grav_db_ftext(char* out, double x) {
+        long long u;
+        int s, k = 0;
+        if (fabs(x) >= 1e-4 && grav_db_units(x, &u, &s)) {                    /* (%g writes smaller ones as 1e-05) */
+            static const int ten[] = { 1, 10, 100, 1000, 10000, 100000, 1000000 };
+            unsigned long long a = u < 0 ? 0ULL - (unsigned long long)u : (unsigned long long)u;
+            k = grav_db_utext(out, a / (unsigned)ten[s], u < 0);
+            if (!s) return k;
+            unsigned rest = (unsigned)(a % (unsigned)ten[s]);
+            out[k++] = '.';
+            for (int i = s - 1; i >= 0; i--) { out[k + i] = (char)('0' + rest % 10); rest /= 10; }
+            k += s;
+            out[k] = 0;
+            return k;
+        }
+        return (int)strlen(grav_dtoa(x, out));
+    }
     %}
 
     // A database failure: SQL the database rejects, a constraint it enforces, a
@@ -70,6 +103,18 @@ namespace db {
         public fn kind() -> string { return "DbError"; }
     }
 
+    // `x` as Decimal.fromFloat has it, faster for the prices and the like that databases hold.
+    fn __decimalOf(x: float) -> Decimal {
+        let units = 0 as long;
+        let scale = 0;
+        return %{ grav_db_units(x, &units, &scale) %} as bool ? Decimal.of(units, scale) : Decimal.fromFloat(x);
+    }
+    // The same, or null when a Decimal cannot hold it (more than 38 digits, an infinity).
+    fn __tryDecimal(x: float) -> Decimal {
+        let units = 0 as long;
+        let scale = 0;
+        return %{ grav_db_units(x, &units, &scale) %} as bool ? Decimal.of(units, scale) : Decimal.tryFromFloat(x);
+    }
     // What a call's arguments come to as a list.
     fn __list(...args: any) -> Array<any> {
         let n = args.length;
@@ -193,7 +238,7 @@ namespace db {
             if (v is Decimal) { return v as Decimal; }
             if (v is long) { return Decimal.of(v as long); }
             if (v is int) { return Decimal.of((v as int) as long); }
-            if (v is float) { return Decimal.fromFloat(v as float); }
+            if (v is float) { return __decimalOf(v as float); }
             let d = v is string ? Decimal.tryParse(v as string) : null;
             if (d == null) { throw new ValueError("column '" + name + "' is not a decimal number: " + self.getString(name)); }
             return d;
