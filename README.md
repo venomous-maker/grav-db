@@ -10,8 +10,7 @@ of its own, for documents rather than rows: see [MongoDB](#mongodb).
 
 ## Install
 
-grav-db needs Grav 1.24.0-beta.8 or later (for variadic methods, `DynLib` and
-`Crypto.pbkdf2`).
+grav-db needs Grav 1.25.0 or later.
 
 From GitHub:
 
@@ -299,7 +298,7 @@ BSON allows and Grav's strings cannot hold.
 | Call | Gives |
 |------|-------|
 | `insertOne(doc)` | its `_id` (a new `ObjectId` unless it has one) |
-| `insertMany(docs, ordered: true)` | their `_id`s; in as few messages as the server allows |
+| `insertMany(docs, ordered: true)`, `insertMany(doc, doc...)` | their `_id`s; in as few messages as the server allows |
 | `find(filter, projection:, sort:, skip:, limit:, batchSize:, maxTimeMs:)` | a `MongoCursor` |
 | `findOne(filter, ...)`, `findById(id)` | a document or `null` |
 | `updateOne`, `updateMany(filter, change, upsert: false)` | `matched`, `modified`, `upsertedId` |
