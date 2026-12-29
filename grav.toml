@@ -1,6 +1,6 @@
 name = "grav-db"
 lib = "src/db.grav"
-grav = ">=1.24.0"
+grav = ">=1.25.0"
 paths = ["src"]
 
 [dependencies]

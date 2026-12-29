@@ -23,7 +23,6 @@ namespace db {
     #include <ctype.h>
     #include <limits.h>
     #include <math.h>
-    #include <pthread.h>
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
@@ -100,20 +99,17 @@ namespace db {
         GRAV_DYN_OPTIONAL(0, grav_my_field_attr, "mariadb_field_attr"),
     };
     _Static_assert(GRAV_DYN_COUNT(grav_my_syms) == sizeof grav_my / sizeof(void*) + 2, "a function is missing from grav_my_syms");
+    /* (the client library wants to be started once, after it was loaded) */
+    static const char* grav_my_start(void) { return grav_my.library_init(0, 0, 0) == 0 ? 0 : "it did not start"; }
     static GravDynTable grav_my_lib = {
         .file = { { { "libmariadb.so.3", "libmariadb.so", "libmysqlclient.so.24", "libmysqlclient.so.21",
                        "libmysqlclient.so", "libmariadb.dylib", "libmysqlclient.dylib" }, 1 } },
-        .syms = grav_my_syms, .count = GRAV_DYN_COUNT(grav_my_syms),
+        .syms = grav_my_syms, .count = GRAV_DYN_COUNT(grav_my_syms), .start = grav_my_start,
     };
-    static int grav_my_ok = 0;
-    static pthread_once_t grav_my_once = PTHREAD_ONCE_INIT;
-    /* (the client library wants to be started once, after it was loaded) */
-    static void grav_my_start(void) { grav_my_ok = grav_my.library_init(0, 0, 0) == 0; }
     static int grav_my_ready(void) {
         if (!grav_dyn_ready(&grav_my_lib)) return 0;
-        pthread_once(&grav_my_once, grav_my_start);
-        if (grav_my_ok && grav_my_thread_init) grav_my_thread_init();   /* (once per thread is enough; more is harmless) */
-        return grav_my_ok;
+        if (grav_my_thread_init) grav_my_thread_init();   /* (once per thread is enough; more is harmless) */
+        return 1;
     }
     static const char* grav_my_copy(const char* s, long n) {
         if (!s) s = "";
@@ -297,7 +293,7 @@ namespace db {
             case GRAV_ANY_FLOAT: {
                 double d = v.v.f;
                 if (!isfinite(d)) return -2;
-                k = grav_db_ftext(tmp, d);
+                k = (int)strlen(grav_dtoa(d, tmp));
                 if (!strpbrk(tmp, "eEni")) { memcpy(tmp + k, "e0", 3); k += 2; }   /* (a DOUBLE literal, not a DECIMAL one) */
                 break;
             }
@@ -549,7 +545,7 @@ namespace db {
         private static fn unescape(s: string) -> string { return %{ grav_my_unescape(s) %} as string; }
         private static fn need() {
             if (!MySql.available()) { throw new StateError("MySQL is not available: no libmariadb or libmysqlclient could be loaded: " +
-                                                              %{ grav_strdup(grav_my_lib.why[0] ? grav_my_lib.why : "it did not start") %} as string); }
+                                                              %{ grav_strdup(grav_my_lib.why) %} as string); }
         }
     }
 

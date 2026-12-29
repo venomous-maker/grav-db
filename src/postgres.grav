@@ -24,7 +24,6 @@ namespace db {
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
-    #include <math.h>
     static struct {
         void* (*connectdbParams)(const char* const*, const char* const*, int);
         int (*status)(const void*);
@@ -314,13 +313,7 @@ namespace db {
             case GRAV_ANY_INT: case GRAV_ANY_ENUM: grav_db_itext(t, (long long)v.v.i); break;
             case GRAV_ANY_UINT: grav_db_utext(t, (unsigned long long)v.v.u, 0); break;
             case GRAV_ANY_BOOL: strcpy(t, v.v.b ? "true" : "false"); break;
-            case GRAV_ANY_FLOAT: {
-                double d = v.v.f;
-                if (isnan(d)) strcpy(t, "NaN");
-                else if (isinf(d)) strcpy(t, d > 0 ? "Infinity" : "-Infinity");
-                else grav_db_ftext(t, d);
-                break;
-            }
+            case GRAV_ANY_FLOAT: grav_dtoa(v.v.f, t); break;      /* (NaN, Infinity and -Infinity as PostgreSQL has them) */
             case GRAV_ANY_STR: h->vals[i] = v.v.s; h->lens[i] = (int)grav_str_len(v.v.s); return 0;
             default: return -1;
         }

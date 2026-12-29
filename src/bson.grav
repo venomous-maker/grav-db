@@ -586,10 +586,8 @@ namespace db {
     static void grav_bson_ohex(GravBsonOut* o, const grav_u8* p) { char h[25]; for (int i = 0; i < 12; i++) snprintf(h + 2 * i, 3, "%02x", p[i]); grav_bson_o(o, h, 24); }
     /* The shortest text that reads back as d, always with a point or an exponent. */
     static void grav_bson_dtext(double d, char out[40]) {
-        if (isnan(d)) { strcpy(out, "NaN"); return; }
-        if (isinf(d)) { strcpy(out, d > 0 ? "Infinity" : "-Infinity"); return; }
-        for (int k = 15; k <= 17; k++) { snprintf(out, 32, "%.*g", k, d); if (strtod(out, 0) == d) break; }
-        if (!strpbrk(out, ".e")) strcat(out, ".0");
+        grav_dtoa(d, out);                                    /* (NaN, Infinity and -Infinity too) */
+        if (isfinite(d) && !strpbrk(out, ".e")) strcat(out, ".0");
     }
     /* A UTC datetime in the years 1970 to 9999 as ISO 8601. */
     static void grav_bson_iso(long long ms, char out[40]) {
